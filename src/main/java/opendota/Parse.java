@@ -75,6 +75,9 @@ public class Parse {
     };
 
     private Float getPreciseLocation (Integer cell, Float vec) {
+      if (cell == null || vec == null || !Float.isFinite(vec)) {
+        return null;
+      }
       return (cell*128.0f+vec)/128;
     }
 
@@ -463,11 +466,11 @@ public class Parse {
             combatLogEntry.targetillusion = cle.isTargetIllusion();
             combatLogEntry.value = cle.getValue();
             float stunDuration = cle.getStunDuration();
-            if (stunDuration > 0) {
+            if (Float.isFinite(stunDuration) && stunDuration > 0) {
                 combatLogEntry.stun_duration = stunDuration;
             }
             float slowDuration = cle.getSlowDuration();
-            if (slowDuration > 0) {
+            if (Float.isFinite(slowDuration) && slowDuration > 0) {
                 combatLogEntry.slow_duration = slowDuration;
             }
             // value may be out of bounds in string table, we can only get valuename if a
@@ -778,7 +781,7 @@ public class Parse {
                             validIndices[i]);
                     Float participation = getEntityProperty(pr,
                             "m_vecPlayerTeamData.%i.m_flTeamFightParticipation", validIndices[i]);
-                    if (participation != null && participation != Float.POSITIVE_INFINITY) {
+                    if (participation != null && Float.isFinite(participation)) {
                         entry.teamfight_participation = participation;
                     }
                     entry.level = getEntityProperty(pr, "m_vecPlayerTeamData.%i.m_iLevel", validIndices[i]);
@@ -806,7 +809,10 @@ public class Parse {
                         entry.gold = getEntityProperty(dataTeam, "m_vecDataTeam.%i.m_iTotalEarnedGold", teamSlot);
                         entry.lh = getEntityProperty(dataTeam, "m_vecDataTeam.%i.m_iLastHitCount", teamSlot);
                         entry.xp = getEntityProperty(dataTeam, "m_vecDataTeam.%i.m_iTotalEarnedXP", teamSlot);
-                        entry.stuns = getEntityProperty(dataTeam, "m_vecDataTeam.%i.m_fStuns", teamSlot);
+                        Float stuns = getEntityProperty(dataTeam, "m_vecDataTeam.%i.m_fStuns", teamSlot);
+                        if (stuns != null && Float.isFinite(stuns)) {
+                            entry.stuns = stuns;
+                        }
                         // the game's own counter, the same number as the scoreboard's tower_damage
                         Float towerDamage = getEntityProperty(dataTeam, "m_vecDataTeam.%i.m_flTowerDamage", teamSlot);
                         entry.tower_damage = towerDamage == null ? null : Math.round(towerDamage);
