@@ -275,7 +275,7 @@ class RegisterTask extends TimerTask {
                 String ip;
                 if (System.getenv().containsKey("EXTERNAL")) {
                     // If configured as external, request external IP and report it
-                    ip = httpGet(registryHost + "/ip").trim();
+                    ip = httpGet("http://" + registryHost + "/ip").trim();
                 } else {
                     // Otherwise, use the local host's address as the internal IP
                     ip = java.net.InetAddress.getLocalHost().getHostAddress();
