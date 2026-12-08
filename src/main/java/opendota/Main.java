@@ -13,6 +13,7 @@ import java.net.URLDecoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -20,7 +21,6 @@ import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream;
 import org.apache.commons.compress.compressors.zstandard.ZstdCompressorInputStream;
@@ -46,11 +46,25 @@ public class Main {
     // at once; an unbounded thread pool could spawn enough concurrent
     // requests to exhaust available memory under load.
     static final int MAX_THREADS = Runtime.getRuntime().availableProcessors() * 5;
-    private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
+    static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(15);
+    static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
+    static final long DOWNLOAD_TIMEOUT_SECONDS = 180;
+    static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
+        .connectTimeout(CONNECT_TIMEOUT)
         .followRedirects(HttpClient.Redirect.NORMAL)
         .build();
 
     public static void main(String[] args) throws Exception {
+        // Configure com.sun.net.httpserver request/response timeouts (in ms)
+        // before HttpServer initializes ServerConfig, so stalled clients
+        // cannot hold sockets/FDs open indefinitely.
+        if (System.getProperty("sun.net.httpserver.maxReqTime") == null) {
+            System.setProperty("sun.net.httpserver.maxReqTime", "60000");
+        }
+        if (System.getProperty("sun.net.httpserver.maxRspTime") == null) {
+            System.setProperty("sun.net.httpserver.maxRspTime", "300000");
+        }
+
         HttpServer server = HttpServer.create(new InetSocketAddress(Integer.valueOf("5600")), 0);
         server.createContext("/", new MyHandler());
         server.createContext("/healthz", new HealthHandler());
@@ -67,76 +81,120 @@ public class Main {
     static class MyHandler implements HttpHandler {
         @Override
         public void handle(HttpExchange t) throws IOException {
-            t.sendResponseHeaders(200, 0);
-            InputStream is = t.getRequestBody();
-            OutputStream os = t.getResponseBody();
-            boolean blob = false;
-            if (t.getRequestURI().getRawQuery() != null && t.getRequestURI().getRawQuery().contains("blob")) {
-                blob = true;
+            try (t) {
+                t.sendResponseHeaders(200, 0);
+                InputStream is = t.getRequestBody();
+                OutputStream os = t.getResponseBody();
+                boolean blob = false;
+                if (t.getRequestURI().getRawQuery() != null && t.getRequestURI().getRawQuery().contains("blob")) {
+                    blob = true;
+                }
+                try {
+                    new Parse(is, os, blob);
+                } catch (Exception e) {
+                    e.printStackTrace();
+                }
             }
-            try {
-                new Parse(is, os, blob);
-            } catch (Exception e) {
-                e.printStackTrace();
-            }
-            os.close();
         }
     }
 
     static class HealthHandler implements HttpHandler {
         @Override
         public void handle(HttpExchange t) throws IOException {
-            t.sendResponseHeaders(200, 2);
-            OutputStream os = t.getResponseBody();
-            os.write("ok".getBytes());
-            os.close();
+            try (t) {
+                t.sendResponseHeaders(200, 2);
+                OutputStream os = t.getResponseBody();
+                os.write("ok".getBytes());
+            }
         }
     }
 
     static class BlobHandler implements HttpHandler {
         @Override
         public void handle(HttpExchange t) throws IOException {
-            URI replayUrl;
-            try {
-                Map<String, String> query = splitQuery(t.getRequestURI());
-                replayUrl = URI.create(query.get("replay_url"));
-            } catch (Exception e) {
-                System.err.println("Failed to parse replay_url from request: " + t.getRequestURI());
-                e.printStackTrace();
-                // Missing or malformed replay_url query parameter
-                t.sendResponseHeaders(500, 0);
-                t.getResponseBody().close();
-                return;
-            }
-            // Stage 1: download the full replay into memory
-            long tStart = System.currentTimeMillis();
-            System.err.println("Download started for replay_url: " + replayUrl);
-            byte[] compressIn;
-            try {
-                HttpRequest request = HttpRequest.newBuilder()
-                        .uri(replayUrl)
-                        .build();
-                // The request timeout only covers receiving headers, so bound
-                // the full exchange (including the body) via the future
-                CompletableFuture<HttpResponse<byte[]>> future =
-                        HTTP_CLIENT.sendAsync(request, HttpResponse.BodyHandlers.ofByteArray());
+            try (t) {
+                URI replayUrl;
                 try {
-                    compressIn = future.get(180, TimeUnit.SECONDS).body();
-                } catch (TimeoutException e) {
-                    future.cancel(true);
-                    throw e;
+                    Map<String, String> query = splitQuery(t.getRequestURI());
+                    replayUrl = URI.create(query.get("replay_url"));
+                } catch (Exception e) {
+                    System.err.println("Failed to parse replay_url from request: " + t.getRequestURI());
+                    e.printStackTrace();
+                    // Missing or malformed replay_url query parameter
+                    t.sendResponseHeaders(500, -1);
+                    return;
                 }
-            } catch (Exception e) {
-                e.printStackTrace();
-                System.err.println("Download failed for replay_url: " + replayUrl);
-                // Network/connection failure while downloading, may be worth retrying
-                t.sendResponseHeaders(500, 0);
-                t.getResponseBody().close();
-                return;
-            }
-            long tDownloaded = System.currentTimeMillis();
-            System.err.format("download: %dms (%s)\n", tDownloaded - tStart, replayUrl);
+                // Stage 1: download the full replay into memory
+                long tStart = System.currentTimeMillis();
+                System.err.println("Download started for replay_url: " + replayUrl);
+                byte[] compressIn;
+                try {
+                    HttpRequest request = HttpRequest.newBuilder()
+                            .uri(replayUrl)
+                            .timeout(REQUEST_TIMEOUT)
+                            .build();
+                    // The request timeout only covers receiving headers, so bound
+                    // the full exchange (including the body) via the future
+                    CompletableFuture<HttpResponse<byte[]>> future =
+                            HTTP_CLIENT.sendAsync(request, HttpResponse.BodyHandlers.ofByteArray());
+                    try {
+                        compressIn = future.get(DOWNLOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS).body();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw e;
+                    } finally {
+                        if (!future.isDone()) {
+                            future.cancel(true);
+                        }
+                    }
+                } catch (Exception e) {
+                    e.printStackTrace();
+                    System.err.println("Download failed for replay_url: " + replayUrl);
+                    // Network/connection failure while downloading, may be worth retrying
+                    t.sendResponseHeaders(500, -1);
+                    return;
+                }
+                long tDownloaded = System.currentTimeMillis();
+                System.err.format("download: %dms (%s)\n", tDownloaded - tStart, replayUrl);
 
+                // Stage 2: decompress (on the fly) and parse
+                byte[] parseOut;
+                try (InputStream pi = openParseInput(compressIn)) {
+                    ByteArrayOutputStream parseOutStream = new ByteArrayOutputStream();
+                    new Parse(pi, parseOutStream, true);
+                    parseOut = parseOutStream.toByteArray();
+                } catch (DecompressionException e) {
+                    e.printStackTrace();
+                    System.err.println("Decompression failed for replay_url: " + replayUrl);
+                    // Corrupted/truncated replay, don't retry
+                    t.sendResponseHeaders(204, -1);
+                    return;
+                } catch (Exception ex) {
+                    String msg = ex.getMessage();
+                    if ("given stream does not seem to contain a valid replay".equals(msg)
+                            || "FAILED_TO_UNCOMPRESS(5)".equals(msg)
+                            || "java.lang.reflect.InvocationTargetException".equals(msg)
+                            || (msg != null && msg.startsWith("invalid embedded packet size"))) {
+                        ex.printStackTrace();
+                        System.err.println("Corrupted/truncated replay for replay_url: " + replayUrl);
+                        // Corrupted/truncated replay, don't retry
+                        t.sendResponseHeaders(204, -1);
+                        return;
+                    }
+                    ex.printStackTrace();
+                    System.err.println("Parse failed for replay_url: " + replayUrl);
+                    t.sendResponseHeaders(500, -1);
+                    return;
+                }
+                long tParsed = System.currentTimeMillis();
+                System.err.format("decompress+parse: %dms (%s)\n", tParsed - tDownloaded, replayUrl);
+
+                t.sendResponseHeaders(200, parseOut.length);
+                t.getResponseBody().write(parseOut);
+            }
+        }
+
+        private static InputStream openParseInput(byte[] compressIn) throws DecompressionException {
             // Determine compression type from the first few bytes
             byte[] header = compressIn.length >= 4 ? Arrays.copyOf(compressIn, 4) : compressIn;
 
@@ -145,51 +203,19 @@ public class Main {
             // is distinguishable from a failure in Parse's own logic. Decompression
             // happens lazily as Parse reads, so there's no second full in-memory
             // copy of the decompressed replay.
-            InputStream parseInput;
-            if (isZstd(header)) {
-                parseInput = guardDecompression(
-                        new ZstdCompressorInputStream(new ByteArrayInputStream(compressIn)));
-            } else if (isBzip2(header)) {
-                parseInput = guardDecompression(
-                        new BZip2CompressorInputStream(new ByteArrayInputStream(compressIn)));
-            } else {
-                parseInput = new ByteArrayInputStream(compressIn);
-            }
-
-            // Stage 2: decompress (on the fly) and parse
-            byte[] parseOut;
-            try (InputStream pi = parseInput) {
-                ByteArrayOutputStream parseOutStream = new ByteArrayOutputStream();
-                new Parse(pi, parseOutStream, true);
-                parseOut = parseOutStream.toByteArray();
-            } catch (DecompressionException e) {
-                e.printStackTrace();
-                System.err.println("Decompression failed for replay_url: " + replayUrl);
-                // Corrupted/truncated replay, don't retry
-                t.sendResponseHeaders(204, 0);
-                t.getResponseBody().close();
-                return;
-            } catch (Exception ex) {
-                if ("given stream does not seem to contain a valid replay".equals(ex.getMessage()) || "FAILED_TO_UNCOMPRESS(5)".equals(ex.getMessage()) || "java.lang.reflect.InvocationTargetException".equals(ex.getMessage()) || ex.getMessage().startsWith("invalid embedded packet size")) {
-                    ex.printStackTrace();
-                    System.err.println("Corrupted/truncated replay for replay_url: " + replayUrl);
-                    // Corrupted/truncated replay, don't retry
-                    t.sendResponseHeaders(204, 0);
-                    t.getResponseBody().close();
-                    return;
+            try {
+                if (isZstd(header)) {
+                    return guardDecompression(
+                            new ZstdCompressorInputStream(new ByteArrayInputStream(compressIn)));
+                } else if (isBzip2(header)) {
+                    return guardDecompression(
+                            new BZip2CompressorInputStream(new ByteArrayInputStream(compressIn)));
+                } else {
+                    return new ByteArrayInputStream(compressIn);
                 }
-                ex.printStackTrace();
-                System.err.println("Parse failed for replay_url: " + replayUrl);
-                t.sendResponseHeaders(500, 0);
-                t.getResponseBody().close();
-                return;
+            } catch (IOException e) {
+                throw new DecompressionException(e);
             }
-            long tParsed = System.currentTimeMillis();
-            System.err.format("decompress+parse: %dms (%s)\n", tParsed - tDownloaded, replayUrl);
-
-            t.sendResponseHeaders(200, parseOut.length);
-            t.getResponseBody().write(parseOut);
-            t.getResponseBody().close();
         }
 
         // Zstd magic number bytes, in file order (little-endian representation of 0xFD2FB528)
@@ -264,10 +290,6 @@ public class Main {
 }
 
 class RegisterTask extends TimerTask {
-    private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
-            .followRedirects(HttpClient.Redirect.NORMAL)
-            .build();
-
     public void run() {
         if (System.getenv().containsKey("SERVICE_REGISTRY_HOST")) {
             try {
@@ -294,19 +316,19 @@ class RegisterTask extends TimerTask {
     private static String httpGet(String url) throws IOException, InterruptedException {
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(url))
-                .timeout(java.time.Duration.ofSeconds(60))
+                .timeout(Duration.ofSeconds(60))
                 .GET()
                 .build();
-        HttpResponse<String> response = HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> response = Main.HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.ofString());
         return response.body();
     }
 
     private static void httpPost(String url) throws IOException, InterruptedException {
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(url))
-                .timeout(java.time.Duration.ofSeconds(60))
+                .timeout(Duration.ofSeconds(60))
                 .POST(HttpRequest.BodyPublishers.noBody())
                 .build();
-        HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.discarding());
+        Main.HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.discarding());
     }
 }
