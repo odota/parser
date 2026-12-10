@@ -53,8 +53,83 @@ public class Main {
         .connectTimeout(CONNECT_TIMEOUT)
         .followRedirects(HttpClient.Redirect.NORMAL)
         .build();
+    static volatile String instanceType =
+        System.getProperty("os.arch") + "-" + Runtime.getRuntime().availableProcessors() + "c";
+
+    private static void detectCloudInstanceTypeAsync() {
+        Thread t = new Thread(() -> {
+            try (HttpClient metaClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(2))
+                .build()) {
+                String detected = probeGceMachineType(metaClient);
+                if (detected == null) {
+                    detected = probeAwsInstanceType(metaClient);
+                }
+                if (detected != null && !detected.isEmpty()) {
+                    instanceType = detected;
+                    System.err.println("Detected instance type: " + instanceType);
+                }
+            }
+        }, "instance-type-detector");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static String probeGceMachineType(HttpClient client) {
+        try {
+            HttpRequest req = HttpRequest.newBuilder()
+                .uri(URI.create("http://metadata.google.internal/computeMetadata/v1/instance/machine-type"))
+                .header("Metadata-Flavor", "Google")
+                .timeout(Duration.ofSeconds(2))
+                .GET()
+                .build();
+            HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() == 200 && resp.body() != null) {
+                String body = resp.body().trim();
+                int idx = body.lastIndexOf('/');
+                String type = idx >= 0 ? body.substring(idx + 1) : body;
+                if (!type.isEmpty()) {
+                    return type.replaceAll("[\\r\\n]+", "");
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static String probeAwsInstanceType(HttpClient client) {
+        try {
+            HttpRequest tokenReq = HttpRequest.newBuilder()
+                .uri(URI.create("http://169.254.169.254/latest/api/token"))
+                .header("X-aws-ec2-metadata-token-ttl-seconds", "60")
+                .timeout(Duration.ofSeconds(2))
+                .PUT(HttpRequest.BodyPublishers.noBody())
+                .build();
+            HttpResponse<String> tokenResp = client.send(tokenReq, HttpResponse.BodyHandlers.ofString());
+            if (tokenResp.statusCode() != 200 || tokenResp.body() == null || tokenResp.body().isBlank()) {
+                return null;
+            }
+            HttpRequest req = HttpRequest.newBuilder()
+                .uri(URI.create("http://169.254.169.254/latest/meta-data/instance-type"))
+                .header("X-aws-ec2-metadata-token", tokenResp.body().trim())
+                .timeout(Duration.ofSeconds(2))
+                .GET()
+                .build();
+            HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() == 200 && resp.body() != null) {
+                String type = resp.body().trim().replaceAll("[\\r\\n]+", "");
+                if (!type.isEmpty()) {
+                    return type;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
 
     public static void main(String[] args) throws Exception {
+        detectCloudInstanceTypeAsync();
+
         // Configure com.sun.net.httpserver request/response timeouts (in ms)
         // before HttpServer initializes ServerConfig, so stalled clients
         // cannot hold sockets/FDs open indefinitely.
@@ -82,6 +157,7 @@ public class Main {
         @Override
         public void handle(HttpExchange t) throws IOException {
             try (t) {
+                t.getResponseHeaders().set("X-Instance-Type", instanceType);
                 t.sendResponseHeaders(200, 0);
                 InputStream is = t.getRequestBody();
                 OutputStream os = t.getResponseBody();
@@ -102,6 +178,7 @@ public class Main {
         @Override
         public void handle(HttpExchange t) throws IOException {
             try (t) {
+                t.getResponseHeaders().set("X-Instance-Type", instanceType);
                 t.sendResponseHeaders(200, 2);
                 OutputStream os = t.getResponseBody();
                 os.write("ok".getBytes());
@@ -189,6 +266,7 @@ public class Main {
                 long tParsed = System.currentTimeMillis();
                 System.err.format("decompress+parse: %dms (%s)\n", tParsed - tDownloaded, replayUrl);
 
+                t.getResponseHeaders().set("X-Instance-Type", instanceType);
                 t.sendResponseHeaders(200, parseOut.length);
                 t.getResponseBody().write(parseOut);
             }
