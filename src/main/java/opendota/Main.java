@@ -2,25 +2,42 @@ package opendota;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.BufferedReader;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UnsupportedEncodingException;
+import java.lang.management.ManagementFactory;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Deque;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
+
+import com.google.gson.JsonNull;
+import com.google.gson.JsonObject;
 
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream;
 import org.apache.commons.compress.compressors.zstandard.ZstdCompressorInputStream;
@@ -55,6 +72,146 @@ public class Main {
         .build();
     static volatile String instanceType =
         System.getProperty("os.arch") + "-" + Runtime.getRuntime().availableProcessors() + "c";
+
+    static final String cpuManufacturer = detectCpuManufacturer();
+
+    // Parse statistics reported by /stats. Only successful parses are counted
+    // (see MyHandler and BlobHandler) and, for /blob, parse time excludes the
+    // replay download.
+    static final AtomicLong totalParses = new AtomicLong();
+
+    // Bounded reservoir of durations (ms) used to estimate p50s without
+    // keeping every duration for the lifetime of the process. Exact while
+    // the corresponding count <= SAMPLE_LIMIT.
+    static final int SAMPLE_LIMIT = 1024;
+    static final List<Long> parseTimeSamples = new ArrayList<>(SAMPLE_LIMIT);
+    static final List<Long> downloadTimeSamples = new ArrayList<>(SAMPLE_LIMIT);
+
+    // Download statistics reported by /stats, for the /blob replay download.
+    // A download is sampled when its bytes have been fully received (whether
+    // or not the replay then parses); failed/timed-out downloads are not
+    // sampled, but timeouts are counted in downloadTimeouts.
+    static final AtomicLong totalDownloads = new AtomicLong();
+    static final AtomicLong downloadTimeouts = new AtomicLong();
+
+    // Completion timestamps (System.nanoTime()) of successful parses in the
+    // trailing window used for parses_per_minute. Guarded by itself.
+    static final long PARSE_WINDOW_NANOS = TimeUnit.MINUTES.toNanos(60);
+    static final Deque<Long> parseTimestamps = new ArrayDeque<>();
+
+    private static void recordSample(List<Long> samples, long count, long durationMs) {
+        synchronized (samples) {
+            if (samples.size() < SAMPLE_LIMIT) {
+                samples.add(durationMs);
+            } else {
+                // Reservoir sampling: the count-th sample replaces a random
+                // existing sample with probability LIMIT/count, keeping the
+                // reservoir representative of all samples since startup.
+                long idx = ThreadLocalRandom.current().nextLong(count);
+                if (idx < SAMPLE_LIMIT) {
+                    samples.set((int) idx, durationMs);
+                }
+            }
+        }
+    }
+
+    private static Long p50Of(List<Long> samples) {
+        synchronized (samples) {
+            if (samples.isEmpty()) {
+                return null;
+            }
+            List<Long> sorted = new ArrayList<>(samples);
+            Collections.sort(sorted);
+            return sorted.get((sorted.size() - 1) / 2);
+        }
+    }
+
+    private static void recordParse(long durationMs) {
+        long count = totalParses.incrementAndGet();
+        recordSample(parseTimeSamples, count, durationMs);
+        synchronized (parseTimestamps) {
+            long now = System.nanoTime();
+            parseTimestamps.addLast(now);
+            pruneParseTimestamps(now);
+        }
+    }
+
+    // Caller must hold the lock on parseTimestamps.
+    private static void pruneParseTimestamps(long nowNanos) {
+        long cutoff = nowNanos - PARSE_WINDOW_NANOS;
+        while (!parseTimestamps.isEmpty() && parseTimestamps.peekFirst() <= cutoff) {
+            parseTimestamps.pollFirst();
+        }
+    }
+
+    private static long parsesInLast60Minutes() {
+        synchronized (parseTimestamps) {
+            pruneParseTimestamps(System.nanoTime());
+            return parseTimestamps.size();
+        }
+    }
+
+    private static void recordDownload(long durationMs) {
+        long count = totalDownloads.incrementAndGet();
+        recordSample(downloadTimeSamples, count, durationMs);
+    }
+
+    private static boolean isDownloadTimeout(Throwable e) {
+        for (Throwable cause = e; cause != null; cause = cause.getCause()) {
+            if (cause instanceof TimeoutException || cause instanceof HttpTimeoutException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String detectCpuManufacturer() {
+        String vendorId = null;
+        String modelName = null;
+        try (BufferedReader reader = Files.newBufferedReader(Path.of("/proc/cpuinfo"), StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null && (vendorId == null || modelName == null)) {
+                int colon = line.indexOf(':');
+                if (colon < 0) {
+                    continue;
+                }
+                String key = line.substring(0, colon).trim();
+                String value = line.substring(colon + 1).trim();
+                if (vendorId == null && key.equals("vendor_id")) {
+                    vendorId = value;
+                } else if (modelName == null && key.equals("model name")) {
+                    modelName = value;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        if (vendorId != null && !vendorId.isEmpty()) {
+            // x86 vendor_id strings are CPUID values, not display names.
+            switch (vendorId) {
+                case "AuthenticAMD":
+                    return "AMD";
+                case "GenuineIntel":
+                    return "Intel";
+                default:
+                    return vendorId;
+            }
+        }
+        if (modelName != null) {
+            if (modelName.contains("Intel")) {
+                return "Intel";
+            }
+            if (modelName.contains("AMD")) {
+                return "AMD";
+            }
+            if (modelName.contains("Apple")) {
+                return "Apple";
+            }
+            if (modelName.contains("ARM")) {
+                return "ARM";
+            }
+        }
+        return "unknown";
+    }
 
     private static void detectCloudInstanceTypeAsync() {
         Thread t = new Thread(() -> {
@@ -144,6 +301,7 @@ public class Main {
         server.createContext("/", new MyHandler());
         server.createContext("/healthz", new HealthHandler());
         server.createContext("/blob", new BlobHandler());
+        server.createContext("/stats", new StatsHandler());
         server.setExecutor(java.util.concurrent.Executors.newFixedThreadPool(MAX_THREADS));
         server.start();
 
@@ -165,8 +323,10 @@ public class Main {
                 if (t.getRequestURI().getRawQuery() != null && t.getRequestURI().getRawQuery().contains("blob")) {
                     blob = true;
                 }
+                long parseStartNanos = System.nanoTime();
                 try {
                     new Parse(is, os, blob);
+                    recordParse(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - parseStartNanos));
                 } catch (Exception e) {
                     e.printStackTrace();
                 }
@@ -182,6 +342,49 @@ public class Main {
                 t.sendResponseHeaders(200, 2);
                 OutputStream os = t.getResponseBody();
                 os.write("ok".getBytes());
+            }
+        }
+    }
+
+    static class StatsHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange t) throws IOException {
+            try (t) {
+                long uptimeMs = ManagementFactory.getRuntimeMXBean().getUptime();
+                long total = totalParses.get();
+                // Rate over the trailing 60 minutes: successful parses
+                // completed in that window, divided by the window length.
+                // Before the JVM has been up for 60 minutes, use uptime as
+                // the window length so the rate isn't understated.
+                long windowMs = Math.min(uptimeMs, TimeUnit.MINUTES.toMillis(60));
+                double parsesPerMinute =
+                        windowMs > 0 ? parsesInLast60Minutes() * 60000.0 / windowMs : 0.0;
+                Long p50ParseTimeMs = p50Of(parseTimeSamples);
+                Long p50DownloadTimeMs = p50Of(downloadTimeSamples);
+
+                JsonObject stats = new JsonObject();
+                stats.addProperty("instance_type", instanceType);
+                stats.addProperty("cpu_manufacturer", cpuManufacturer);
+                stats.addProperty("uptime_seconds", uptimeMs / 1000.0);
+                stats.addProperty("total_parses", total);
+                stats.addProperty("parses_per_minute", parsesPerMinute);
+                if (p50ParseTimeMs == null) {
+                    stats.add("p50_parse_time_ms", JsonNull.INSTANCE);
+                } else {
+                    stats.addProperty("p50_parse_time_ms", p50ParseTimeMs);
+                }
+                if (p50DownloadTimeMs == null) {
+                    stats.add("p50_download_time_ms", JsonNull.INSTANCE);
+                } else {
+                    stats.addProperty("p50_download_time_ms", p50DownloadTimeMs);
+                }
+                stats.addProperty("download_timeouts", downloadTimeouts.get());
+
+                byte[] body = stats.toString().getBytes(StandardCharsets.UTF_8);
+                t.getResponseHeaders().set("X-Instance-Type", instanceType);
+                t.getResponseHeaders().set("Content-Type", "application/json");
+                t.sendResponseHeaders(200, body.length);
+                t.getResponseBody().write(body);
             }
         }
     }
@@ -225,6 +428,9 @@ public class Main {
                         }
                     }
                 } catch (Exception e) {
+                    if (isDownloadTimeout(e)) {
+                        downloadTimeouts.incrementAndGet();
+                    }
                     e.printStackTrace();
                     System.err.println("Download failed for replay_url: " + replayUrl);
                     // Network/connection failure while downloading, may be worth retrying
@@ -233,6 +439,7 @@ public class Main {
                 }
                 long tDownloaded = System.currentTimeMillis();
                 System.err.format("download: %dms (%s)\n", tDownloaded - tStart, replayUrl);
+                recordDownload(tDownloaded - tStart);
 
                 // Stage 2: decompress (on the fly) and parse
                 byte[] parseOut;
@@ -265,6 +472,7 @@ public class Main {
                 }
                 long tParsed = System.currentTimeMillis();
                 System.err.format("decompress+parse: %dms (%s)\n", tParsed - tDownloaded, replayUrl);
+                recordParse(tParsed - tDownloaded);
 
                 t.getResponseHeaders().set("X-Instance-Type", instanceType);
                 t.sendResponseHeaders(200, parseOut.length);
