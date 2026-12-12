@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -58,11 +59,15 @@ public class Main {
         }
     }
 
-    // Caps concurrent /blob requests (and threads) since each one holds full
-    // in-memory copies of the replay (raw, decompressed, and parsed output)
-    // at once; an unbounded thread pool could spawn enough concurrent
-    // requests to exhaust available memory under load.
+    // Caps concurrent parses (direct POSTs and /blob downloads+parses) since
+    // each one holds full in-memory copies of the replay (raw, decompressed,
+    // and parsed output) at once; more concurrent parses than this could
+    // exhaust available memory under load. Enforced by PARSE_PERMITS rather
+    // than by the HTTP dispatch pool so that /stats and /healthz, which take
+    // no permit, always get a thread immediately instead of queueing behind
+    // saturated parse threads.
     static final int MAX_THREADS = Runtime.getRuntime().availableProcessors() * 5;
+    static final Semaphore PARSE_PERMITS = new Semaphore(MAX_THREADS, true);
     static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(15);
     static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
     static final long DOWNLOAD_TIMEOUT_SECONDS = 180;
@@ -302,7 +307,17 @@ public class Main {
         server.createContext("/healthz", new HealthHandler());
         server.createContext("/blob", new BlobHandler());
         server.createContext("/stats", new StatsHandler());
-        server.setExecutor(java.util.concurrent.Executors.newFixedThreadPool(MAX_THREADS));
+        // Dispatch every exchange on a cached pool (a thread is created on
+        // demand and reused for 60s) instead of a fixed pool capped at parse
+        // concurrency. Parse execution itself is gated by PARSE_PERMITS in
+        // MyHandler/BlobHandler, acquired before any replay bytes are read
+        // or downloaded, so excess parse exchanges wait holding no replay
+        // data. /stats and /healthz take no permit, reserving dispatch
+        // capacity for them regardless of parse load. (HttpServer has a
+        // single global executor and the exchange's request/context is not
+        // yet available when it submits the exchange task, so there is no
+        // per-context executor to route /stats to a dedicated thread.)
+        server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
         server.start();
 
         // Re-register ourselves
@@ -315,20 +330,32 @@ public class Main {
         @Override
         public void handle(HttpExchange t) throws IOException {
             try (t) {
-                t.getResponseHeaders().set("X-Instance-Type", instanceType);
-                t.sendResponseHeaders(200, 0);
-                InputStream is = t.getRequestBody();
-                OutputStream os = t.getResponseBody();
-                boolean blob = false;
-                if (t.getRequestURI().getRawQuery() != null && t.getRequestURI().getRawQuery().contains("blob")) {
-                    blob = true;
-                }
-                long parseStartNanos = System.nanoTime();
+                boolean acquired = false;
                 try {
-                    new Parse(is, os, blob);
-                    recordParse(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - parseStartNanos));
-                } catch (Exception e) {
+                    PARSE_PERMITS.acquire();
+                    acquired = true;
+                    t.getResponseHeaders().set("X-Instance-Type", instanceType);
+                    t.sendResponseHeaders(200, 0);
+                    InputStream is = t.getRequestBody();
+                    OutputStream os = t.getResponseBody();
+                    boolean blob = false;
+                    if (t.getRequestURI().getRawQuery() != null && t.getRequestURI().getRawQuery().contains("blob")) {
+                        blob = true;
+                    }
+                    long parseStartNanos = System.nanoTime();
+                    try {
+                        new Parse(is, os, blob);
+                        recordParse(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - parseStartNanos));
+                    } catch (Exception e) {
+                        e.printStackTrace();
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
                     e.printStackTrace();
+                } finally {
+                    if (acquired) {
+                        PARSE_PERMITS.release();
+                    }
                 }
             }
         }
@@ -349,6 +376,9 @@ public class Main {
     static class StatsHandler implements HttpHandler {
         @Override
         public void handle(HttpExchange t) throws IOException {
+            // Deliberately takes no PARSE_PERMITS permit (unlike the parse
+            // handlers): with the cached dispatch pool this is served on its
+            // own thread even when every parse permit is in use.
             try (t) {
                 long uptimeMs = ManagementFactory.getRuntimeMXBean().getUptime();
                 long total = totalParses.get();
@@ -392,6 +422,26 @@ public class Main {
     static class BlobHandler implements HttpHandler {
         @Override
         public void handle(HttpExchange t) throws IOException {
+            boolean acquired = false;
+            try {
+                PARSE_PERMITS.acquire();
+                acquired = true;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                e.printStackTrace();
+                t.close();
+                return;
+            }
+            try {
+                handleBlob(t);
+            } finally {
+                if (acquired) {
+                    PARSE_PERMITS.release();
+                }
+            }
+        }
+
+        private void handleBlob(HttpExchange t) throws IOException {
             try (t) {
                 URI replayUrl;
                 try {
