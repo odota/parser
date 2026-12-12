@@ -631,20 +631,29 @@ public class Main {
 }
 
 class RegisterTask extends TimerTask {
+    // Port the parser binds in Main.main; advertised to the registry.
+    private static final int PARSER_PORT = 5600;
+
     public void run() {
         if (System.getenv().containsKey("SERVICE_REGISTRY_HOST")) {
             try {
                 String registryHost = System.getenv().get("SERVICE_REGISTRY_HOST");
-                String ip;
-                if (System.getenv().containsKey("EXTERNAL")) {
+                String hostPort;
+                String externalHostname = System.getenv().get("EXTERNAL_HOSTNAME");
+                if (externalHostname != null && !externalHostname.isBlank()) {
+                    // Explicitly configured externally accessible hostname:
+                    // advertise it as-is instead of querying the registry
+                    // for our external IP or reading the local network config.
+                    hostPort = withDefaultPort(externalHostname);
+                } else if (System.getenv().containsKey("EXTERNAL")) {
                     // If configured as external, request external IP and report it
-                    ip = httpGet("http://" + registryHost + "/ip").trim();
+                    hostPort = withDefaultPort(httpGet("http://" + registryHost + "/ip").trim());
                 } else {
                     // Otherwise, use the local host's address as the internal IP
-                    ip = java.net.InetAddress.getLocalHost().getHostAddress();
+                    hostPort = withDefaultPort(java.net.InetAddress.getLocalHost().getHostAddress());
                 }
                 long nproc = Main.MAX_THREADS;
-                String registerUrl = "http://" + registryHost + "/register/parser/" + ip + ":5600"
+                String registerUrl = "http://" + registryHost + "/register/parser/" + hostPort
                         + "?size=" + nproc + "&key=" + System.getenv().get("RETRIEVER_SECRET");
                 System.err.println("POST " + registerUrl);
                 httpPost(registerUrl);
@@ -652,6 +661,39 @@ class RegisterTask extends TimerTask {
                 System.err.println(e);
             }
         }
+    }
+
+    // The value registered with the registry is a host[:port] path segment.
+    // Accepts a bare hostname/IP (parser port appended), host:port (used
+    // as-is), or a bracketed/bare IPv6 literal, tolerating a scheme or
+    // trailing path if a URL was configured instead of a bare host.
+    static String withDefaultPort(String host) {
+        String h = host.trim();
+        int schemeEnd = h.indexOf("://");
+        if (schemeEnd >= 0) {
+            h = h.substring(schemeEnd + 3);
+        }
+        int slash = h.indexOf('/');
+        if (slash >= 0) {
+            h = h.substring(0, slash);
+        }
+        if (h.isEmpty()) {
+            return h;
+        }
+        if (h.startsWith("[")) {
+            // "[::1]" or "[::1]:5600"
+            return h.endsWith("]") ? h + ":" + PARSER_PORT : h;
+        }
+        long colons = h.chars().filter(c -> c == ':').count();
+        if (colons == 0) {
+            return h + ":" + PARSER_PORT;
+        }
+        if (colons == 1) {
+            // Already host:port (tolerate a trailing colon)
+            return h.endsWith(":") ? h + PARSER_PORT : h;
+        }
+        // Bare IPv6 literal: bracket it so the port separator is unambiguous
+        return "[" + h + "]:" + PARSER_PORT;
     }
 
     private static String httpGet(String url) throws IOException, InterruptedException {
