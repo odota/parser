@@ -68,6 +68,10 @@ public class Main {
     // saturated parse threads.
     static final int MAX_THREADS = Runtime.getRuntime().availableProcessors() * 5;
     static final Semaphore PARSE_PERMITS = new Semaphore(MAX_THREADS, true);
+    // Requests are admitted with tryAcquire() and fail fast with 503 when no
+    // permit is available, rather than queueing unboundedly for one: queued
+    // requests whose clients have already timed out otherwise pile up as
+    // parked threads holding half-closed sockets.
     static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(15);
     static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
     static final long DOWNLOAD_TIMEOUT_SECONDS = 180;
@@ -330,10 +334,12 @@ public class Main {
         @Override
         public void handle(HttpExchange t) throws IOException {
             try (t) {
-                boolean acquired = false;
+                if (!PARSE_PERMITS.tryAcquire()) {
+                    System.err.println("No parse permit available; rejecting request with 503");
+                    t.sendResponseHeaders(503, -1);
+                    return;
+                }
                 try {
-                    PARSE_PERMITS.acquire();
-                    acquired = true;
                     t.getResponseHeaders().set("X-Instance-Type", instanceType);
                     t.sendResponseHeaders(200, 0);
                     InputStream is = t.getRequestBody();
@@ -349,13 +355,8 @@ public class Main {
                     } catch (Exception e) {
                         e.printStackTrace();
                     }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    e.printStackTrace();
                 } finally {
-                    if (acquired) {
-                        PARSE_PERMITS.release();
-                    }
+                    PARSE_PERMITS.release();
                 }
             }
         }
@@ -422,112 +423,116 @@ public class Main {
     static class BlobHandler implements HttpHandler {
         @Override
         public void handle(HttpExchange t) throws IOException {
-            boolean acquired = false;
-            try {
-                PARSE_PERMITS.acquire();
-                acquired = true;
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                e.printStackTrace();
-                t.close();
-                return;
-            }
-            try {
-                handleBlob(t);
-            } finally {
-                if (acquired) {
+            try (t) {
+                if (!PARSE_PERMITS.tryAcquire()) {
+                    System.err.println("No parse permit available; rejecting request with 503");
+                    t.sendResponseHeaders(503, -1);
+                    return;
+                }
+                byte[] parseOut;
+                try {
+                    parseOut = handleBlob(t);
+                } finally {
                     PARSE_PERMITS.release();
+                }
+                // Write the response after releasing the permit: a client that
+                // stops reading can block this write for a long time, and
+                // holding a permit across it stalls every queued parse behind
+                // it (observed wedging a node with all permits stuck in write).
+                if (parseOut != null) {
+                    t.getResponseHeaders().set("X-Instance-Type", instanceType);
+                    t.sendResponseHeaders(200, parseOut.length);
+                    t.getResponseBody().write(parseOut);
                 }
             }
         }
 
-        private void handleBlob(HttpExchange t) throws IOException {
-            try (t) {
-                URI replayUrl;
+        // Downloads and parses the replay, returning the parsed blob for the
+        // caller to write (after it releases the parse permit), or null if an
+        // error response has already been sent. The caller owns the exchange.
+        private byte[] handleBlob(HttpExchange t) throws IOException {
+            URI replayUrl;
+            try {
+                Map<String, String> query = splitQuery(t.getRequestURI());
+                replayUrl = URI.create(query.get("replay_url"));
+            } catch (Exception e) {
+                System.err.println("Failed to parse replay_url from request: " + t.getRequestURI());
+                e.printStackTrace();
+                // Missing or malformed replay_url query parameter
+                t.sendResponseHeaders(500, -1);
+                return null;
+            }
+            // Stage 1: download the full replay into memory
+            long tStart = System.currentTimeMillis();
+            System.err.println("Download started for replay_url: " + replayUrl);
+            byte[] compressIn;
+            try {
+                HttpRequest request = HttpRequest.newBuilder()
+                        .uri(replayUrl)
+                        .timeout(REQUEST_TIMEOUT)
+                        .build();
+                // The request timeout only covers receiving headers, so bound
+                // the full exchange (including the body) via the future
+                CompletableFuture<HttpResponse<byte[]>> future =
+                        HTTP_CLIENT.sendAsync(request, HttpResponse.BodyHandlers.ofByteArray());
                 try {
-                    Map<String, String> query = splitQuery(t.getRequestURI());
-                    replayUrl = URI.create(query.get("replay_url"));
-                } catch (Exception e) {
-                    System.err.println("Failed to parse replay_url from request: " + t.getRequestURI());
-                    e.printStackTrace();
-                    // Missing or malformed replay_url query parameter
-                    t.sendResponseHeaders(500, -1);
-                    return;
-                }
-                // Stage 1: download the full replay into memory
-                long tStart = System.currentTimeMillis();
-                System.err.println("Download started for replay_url: " + replayUrl);
-                byte[] compressIn;
-                try {
-                    HttpRequest request = HttpRequest.newBuilder()
-                            .uri(replayUrl)
-                            .timeout(REQUEST_TIMEOUT)
-                            .build();
-                    // The request timeout only covers receiving headers, so bound
-                    // the full exchange (including the body) via the future
-                    CompletableFuture<HttpResponse<byte[]>> future =
-                            HTTP_CLIENT.sendAsync(request, HttpResponse.BodyHandlers.ofByteArray());
-                    try {
-                        compressIn = future.get(DOWNLOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS).body();
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw e;
-                    } finally {
-                        if (!future.isDone()) {
-                            future.cancel(true);
-                        }
+                    compressIn = future.get(DOWNLOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS).body();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                } finally {
+                    if (!future.isDone()) {
+                        future.cancel(true);
                     }
-                } catch (Exception e) {
-                    if (isDownloadTimeout(e)) {
-                        downloadTimeouts.incrementAndGet();
-                    }
-                    e.printStackTrace();
-                    System.err.println("Download failed for replay_url: " + replayUrl);
-                    // Network/connection failure while downloading, may be worth retrying
-                    t.sendResponseHeaders(500, -1);
-                    return;
                 }
-                long tDownloaded = System.currentTimeMillis();
-                System.err.format("download: %dms (%s)\n", tDownloaded - tStart, replayUrl);
-                recordDownload(tDownloaded - tStart);
+            } catch (Exception e) {
+                if (isDownloadTimeout(e)) {
+                    downloadTimeouts.incrementAndGet();
+                }
+                e.printStackTrace();
+                System.err.println("Download failed for replay_url: " + replayUrl);
+                // Network/connection failure while downloading, may be worth retrying
+                t.sendResponseHeaders(500, -1);
+                return null;
+            }
+            long tDownloaded = System.currentTimeMillis();
+            System.err.format("download: %dms (%s)\n", tDownloaded - tStart, replayUrl);
+            recordDownload(tDownloaded - tStart);
 
-                // Stage 2: decompress (on the fly) and parse
-                byte[] parseOut;
-                try (InputStream pi = openParseInput(compressIn)) {
-                    ByteArrayOutputStream parseOutStream = new ByteArrayOutputStream();
-                    new Parse(pi, parseOutStream, true);
-                    parseOut = parseOutStream.toByteArray();
-                } catch (DecompressionException e) {
-                    e.printStackTrace();
-                    System.err.println("Decompression failed for replay_url: " + replayUrl);
+            // Stage 2: decompress (on the fly) and parse
+            byte[] parseOut;
+            try (InputStream pi = openParseInput(compressIn)) {
+                ByteArrayOutputStream parseOutStream = new ByteArrayOutputStream();
+                new Parse(pi, parseOutStream, true);
+                parseOut = parseOutStream.toByteArray();
+            } catch (DecompressionException e) {
+                e.printStackTrace();
+                System.err.println("Decompression failed for replay_url: " + replayUrl);
+                // Corrupted/truncated replay, don't retry
+                t.sendResponseHeaders(204, -1);
+                return null;
+            } catch (Exception ex) {
+                String msg = ex.getMessage();
+                if ("given stream does not seem to contain a valid replay".equals(msg)
+                        || "FAILED_TO_UNCOMPRESS(5)".equals(msg)
+                        || "java.lang.reflect.InvocationTargetException".equals(msg)
+                        || (msg != null && msg.startsWith("invalid embedded packet size"))) {
+                    ex.printStackTrace();
+                    System.err.println("Corrupted/truncated replay for replay_url: " + replayUrl);
                     // Corrupted/truncated replay, don't retry
                     t.sendResponseHeaders(204, -1);
-                    return;
-                } catch (Exception ex) {
-                    String msg = ex.getMessage();
-                    if ("given stream does not seem to contain a valid replay".equals(msg)
-                            || "FAILED_TO_UNCOMPRESS(5)".equals(msg)
-                            || "java.lang.reflect.InvocationTargetException".equals(msg)
-                            || (msg != null && msg.startsWith("invalid embedded packet size"))) {
-                        ex.printStackTrace();
-                        System.err.println("Corrupted/truncated replay for replay_url: " + replayUrl);
-                        // Corrupted/truncated replay, don't retry
-                        t.sendResponseHeaders(204, -1);
-                        return;
-                    }
-                    ex.printStackTrace();
-                    System.err.println("Parse failed for replay_url: " + replayUrl);
-                    t.sendResponseHeaders(500, -1);
-                    return;
+                    return null;
                 }
-                long tParsed = System.currentTimeMillis();
-                System.err.format("decompress+parse: %dms (%s)\n", tParsed - tDownloaded, replayUrl);
-                recordParse(tParsed - tDownloaded);
-
-                t.getResponseHeaders().set("X-Instance-Type", instanceType);
-                t.sendResponseHeaders(200, parseOut.length);
-                t.getResponseBody().write(parseOut);
+                ex.printStackTrace();
+                System.err.println("Parse failed for replay_url: " + replayUrl);
+                t.sendResponseHeaders(500, -1);
+                return null;
             }
+            long tParsed = System.currentTimeMillis();
+            System.err.format("decompress+parse: %dms (%s)\n", tParsed - tDownloaded, replayUrl);
+            recordParse(tParsed - tDownloaded);
+
+            return parseOut;
         }
 
         private static InputStream openParseInput(byte[] compressIn) throws DecompressionException {
