@@ -299,7 +299,7 @@ public class Main {
             System.setProperty("sun.net.httpserver.maxReqTime", "60000");
         }
         if (System.getProperty("sun.net.httpserver.maxRspTime") == null) {
-            System.setProperty("sun.net.httpserver.maxRspTime", "300000");
+            System.setProperty("sun.net.httpserver.maxRspTime", "180000");
         }
 
         HttpServer server = HttpServer.create(new InetSocketAddress(Integer.valueOf("5600")), 0);
