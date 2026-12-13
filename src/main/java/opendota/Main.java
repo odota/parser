@@ -67,9 +67,9 @@ public class Main {
     }
 
     // Caps concurrent parses (direct POSTs and /blob downloads+parses) since
-    // each one holds in-memory copies of the replay (including the raw replay,
-    // unless temp-file storage is enabled with REPLAY_TEMP_FILE=true; see
-    // below) and the parsed output at once; more concurrent parses than this
+    // each one holds in-memory copies of the replay (the raw replay is
+    // streamed to a temp file by default; see below) and the parsed output
+    // at once; more concurrent parses than this
     // could exhaust available memory under load. Enforced by PARSE_PERMITS
     // rather than by the HTTP dispatch pool so that /stats and /healthz, which
     // take no permit, always get a thread immediately instead of queueing
@@ -88,24 +88,25 @@ public class Main {
         .followRedirects(HttpClient.Redirect.NORMAL)
         .build();
 
-    // By default, /blob holds the downloaded replay bytes in memory until
-    // parsing. Set REPLAY_TEMP_FILE=true (or -Dopendota.replayTempFile=true)
-    // to stream the downloaded replay to a temporary file on disk instead
-    // (see TempReplayFile). REPLAY_TEMP_DIR (or -Dopendota.replayTempDir)
-    // overrides the temp directory, which defaults to java.io.tmpdir.
+    // By default, /blob streams the downloaded replay to a temporary file
+    // on disk and parses from it (see TempReplayFile). Set
+    // REPLAY_TEMP_FILE=false (or -Dopendota.replayTempFile=false) to hold
+    // the downloaded replay bytes in memory until parsing instead.
+    // REPLAY_TEMP_DIR (or -Dopendota.replayTempDir) overrides the temp
+    // directory, which defaults to java.io.tmpdir.
     static final boolean REPLAY_TEMP_FILE = resolveReplayTempFile();
     static final Path REPLAY_TEMP_DIR = resolveReplayTempDir(REPLAY_TEMP_FILE);
 
-    // In-memory storage unless explicitly enabled: unset/blank means the
-    // default (false), true/1/yes/on selects temporary file storage,
-    // and anything unrecognized falls back to the default with a warning.
+    // Temporary file storage by default: unset/blank means the default
+    // (true), false/0/no/off selects in-memory storage, and anything
+    // unrecognized falls back to the default with a warning.
     private static boolean resolveReplayTempFile() {
         String value = System.getProperty("opendota.replayTempFile");
         if (value == null) {
             value = System.getenv("REPLAY_TEMP_FILE");
         }
         if (value == null || value.isBlank()) {
-            return false;
+            return true;
         }
         switch (value.trim().toLowerCase(Locale.ROOT)) {
             case "true":
@@ -120,8 +121,8 @@ public class Main {
                 return false;
             default:
                 System.err.println("Unrecognized REPLAY_TEMP_FILE value '" + value
-                        + "'; using in-memory storage (the default)");
-                return false;
+                        + "'; using temporary file storage (the default)");
+                return true;
         }
     }
 

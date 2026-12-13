@@ -28,9 +28,9 @@ How the advertised host is chosen, in order of precedence:
 
 Replay storage
 ----
-By default, `/blob` holds the downloaded replay in memory. Set
-`REPLAY_TEMP_FILE=true` to stream the download to a temporary file on disk
-and parse from that file instead.
+By default, `/blob` streams the downloaded replay to a temporary file on
+disk and parses from that file. Set `REPLAY_TEMP_FILE=false` to hold the
+downloaded replay in memory instead.
 When enabled, the file is opened with NIO's
 `DELETE_ON_CLOSE`, so its bytes are held only through the open file handle
 (POSIX providers unlink it at open; Windows deletes it when the last
@@ -46,11 +46,11 @@ cleanup code could run.
   is the goal.
 * The system properties `-Dopendota.replayTempFile` and
   `-Dopendota.replayTempDir` are equivalents and take precedence over the
-  env vars (so `-Dopendota.replayTempFile=true` selects the temporary-file
+  env vars (so `-Dopendota.replayTempFile=false` selects the in-memory
   mode). Unset, blank, or unrecognized `REPLAY_TEMP_FILE` values use the
-  default in-memory storage.
+  default temporary-file storage.
 
 The mode in effect is reported by `/stats` as `replay_temp_file` (and
 `replay_temp_dir` when enabled). The parsed output returned by `/blob` is
-still held in memory either way; only the downloaded replay moves to disk,
-and only when `REPLAY_TEMP_FILE=true` is set.
+still held in memory either way; only the downloaded replay moves to disk
+(unless `REPLAY_TEMP_FILE=false` is set).
