@@ -2,6 +2,7 @@ package opendota;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.FilterInputStream;
 import java.io.IOException;
@@ -16,9 +17,13 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
+import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -27,10 +32,12 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
@@ -60,13 +67,15 @@ public class Main {
     }
 
     // Caps concurrent parses (direct POSTs and /blob downloads+parses) since
-    // each one holds full in-memory copies of the replay (raw, decompressed,
-    // and parsed output) at once; more concurrent parses than this could
+    // each one holds in-memory copies of the replay (the raw replay too,
+    // unless the default temp-file storage is disabled with
+    // REPLAY_TEMP_FILE=false; see below) and the parsed output at once;
+    // more concurrent parses than this could
     // exhaust available memory under load. Enforced by PARSE_PERMITS rather
     // than by the HTTP dispatch pool so that /stats and /healthz, which take
     // no permit, always get a thread immediately instead of queueing behind
     // saturated parse threads.
-    static final int MAX_THREADS = Runtime.getRuntime().availableProcessors() * 3;
+    static final int MAX_THREADS = Runtime.getRuntime().availableProcessors() * 5;
     static final Semaphore PARSE_PERMITS = new Semaphore(MAX_THREADS, true);
     // Requests are admitted with tryAcquire() and fail fast with 503 when no
     // permit is available, rather than queueing unboundedly for one: queued
@@ -79,6 +88,117 @@ public class Main {
         .connectTimeout(CONNECT_TIMEOUT)
         .followRedirects(HttpClient.Redirect.NORMAL)
         .build();
+
+    // /blob streams the downloaded replay to a temporary file on disk
+    // instead of holding the raw bytes in memory until parsing (see
+    // TempReplayFile); this is the default. Set REPLAY_TEMP_FILE=false
+    // (or -Dopendota.replayTempFile=false) to keep the raw replay in
+    // memory instead. REPLAY_TEMP_DIR (or -Dopendota.replayTempDir)
+    // overrides the temp directory, which defaults to java.io.tmpdir.
+    static final boolean REPLAY_TEMP_FILE = resolveReplayTempFile();
+    static final Path REPLAY_TEMP_DIR = resolveReplayTempDir(REPLAY_TEMP_FILE);
+
+    // Temp-file storage unless explicitly disabled: unset/blank means the
+    // default (true), false/0/no/off selects the in-memory alternative,
+    // and anything unrecognized falls back to the default with a warning.
+    private static boolean resolveReplayTempFile() {
+        String value = System.getProperty("opendota.replayTempFile");
+        if (value == null) {
+            value = System.getenv("REPLAY_TEMP_FILE");
+        }
+        if (value == null || value.isBlank()) {
+            return true;
+        }
+        switch (value.trim().toLowerCase(Locale.ROOT)) {
+            case "true":
+            case "1":
+            case "yes":
+            case "on":
+                return true;
+            case "false":
+            case "0":
+            case "no":
+            case "off":
+                return false;
+            default:
+                System.err.println("Unrecognized REPLAY_TEMP_FILE value '" + value
+                        + "'; using temporary file storage (the default)");
+                return true;
+        }
+    }
+
+    // Null means java.io.tmpdir. An explicit directory that cannot be
+    // created falls back to it rather than failing every download.
+    private static Path resolveReplayTempDir(boolean tempFileEnabled) {
+        if (!tempFileEnabled) {
+            return null;
+        }
+        String value = System.getProperty("opendota.replayTempDir");
+        if (value == null) {
+            value = System.getenv("REPLAY_TEMP_DIR");
+        }
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        Path dir = Path.of(value.trim());
+        try {
+            Files.createDirectories(dir);
+            return dir;
+        } catch (IOException e) {
+            System.err.println("Replay temp dir " + dir + " is not usable (" + e + "); using java.io.tmpdir");
+            return null;
+        }
+    }
+
+    /**
+     * A downloaded replay spooled to a temp file opened with
+     * StandardOpenOption.DELETE_ON_CLOSE. The bytes are held only through
+     * the open channel: POSIX providers unlink the file at open, other
+     * providers delete it when the last handle closes -- in both cases the
+     * OS discards the data when the channel closes, and also if the JVM
+     * dies for any reason (including SIGKILL from the kernel OOM killer,
+     * where no finally block or shutdown hook runs). No directory-entry
+     * cleanup is left to application code.
+     */
+    static final class TempReplayFile implements AutoCloseable {
+        private final FileChannel channel;
+
+        private TempReplayFile(FileChannel channel) {
+            this.channel = channel;
+        }
+
+        static TempReplayFile create() throws IOException {
+            Path path = REPLAY_TEMP_DIR != null
+                    ? Files.createTempFile(REPLAY_TEMP_DIR, "replay-", ".dem")
+                    : Files.createTempFile("replay-", ".dem");
+            try {
+                return new TempReplayFile(FileChannel.open(path, StandardOpenOption.READ,
+                        StandardOpenOption.WRITE, StandardOpenOption.DELETE_ON_CLOSE));
+            } catch (IOException e) {
+                // Don't leak the empty named file.
+                try {
+                    Files.deleteIfExists(path);
+                } catch (IOException deleteError) {
+                    e.addSuppressed(deleteError);
+                }
+                throw e;
+            }
+        }
+
+        FileChannel channel() {
+            return channel;
+        }
+
+        @Override
+        public void close() {
+            try {
+                channel.close(); // deletes the file (DELETE_ON_CLOSE)
+            } catch (IOException e) {
+                System.err.println("Failed to close temp replay file: " + e);
+            }
+        }
+    }
+
     static volatile String instanceType =
         System.getProperty("os.arch") + "-" + Runtime.getRuntime().availableProcessors() + "c";
 
@@ -294,6 +414,13 @@ public class Main {
     }
 
     public static void main(String[] args) throws Exception {
+        if (REPLAY_TEMP_FILE) {
+            System.err.println("Storing downloaded replays in temporary files under "
+                    + (REPLAY_TEMP_DIR != null ? REPLAY_TEMP_DIR : System.getProperty("java.io.tmpdir")));
+        } else {
+            System.err.println("REPLAY_TEMP_FILE=false; holding downloaded replays in memory");
+        }
+
         detectCloudInstanceTypeAsync();
 
         // Configure com.sun.net.httpserver request/response timeouts (in ms)
@@ -410,6 +537,11 @@ public class Main {
                     stats.addProperty("p50_download_time_ms", p50DownloadTimeMs);
                 }
                 stats.addProperty("download_timeouts", downloadTimeouts.get());
+                stats.addProperty("replay_temp_file", REPLAY_TEMP_FILE);
+                if (REPLAY_TEMP_FILE) {
+                    stats.addProperty("replay_temp_dir", REPLAY_TEMP_DIR != null
+                            ? REPLAY_TEMP_DIR.toString() : System.getProperty("java.io.tmpdir"));
+                }
 
                 byte[] body = stats.toString().getBytes(StandardCharsets.UTF_8);
                 t.getResponseHeaders().set("X-Instance-Type", instanceType);
@@ -462,97 +594,183 @@ public class Main {
                 t.sendResponseHeaders(500, -1);
                 return null;
             }
-            // Stage 1: download the full replay into memory
-            long tStart = System.currentTimeMillis();
-            System.err.println("Download started for replay_url: " + replayUrl);
-            byte[] compressIn;
+            // Stage 1: download the full replay, into memory or (when
+            // REPLAY_TEMP_FILE is enabled) streamed to a DELETE_ON_CLOSE
+            // temp file on disk (see TempReplayFile). The finally below
+            // closes that file -- deleting it -- on every exit path:
+            // success, download failure/timeout, and decompression/parse
+            // failure.
+            TempReplayFile tempReplayFile = null;
             try {
-                HttpRequest request = HttpRequest.newBuilder()
-                        .uri(replayUrl)
-                        .timeout(REQUEST_TIMEOUT)
-                        .build();
-                // The request timeout only covers receiving headers, so bound
-                // the full exchange (including the body) via the future
-                CompletableFuture<HttpResponse<byte[]>> future =
-                        HTTP_CLIENT.sendAsync(request, HttpResponse.BodyHandlers.ofByteArray());
+                long tStart = System.currentTimeMillis();
+                System.err.println("Download started for replay_url: " + replayUrl);
+                byte[] compressIn = null;
                 try {
-                    compressIn = future.get(DOWNLOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS).body();
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw e;
-                } finally {
-                    if (!future.isDone()) {
-                        future.cancel(true);
+                    HttpRequest request = HttpRequest.newBuilder()
+                            .uri(replayUrl)
+                            .timeout(REQUEST_TIMEOUT)
+                            .build();
+                    if (REPLAY_TEMP_FILE) {
+                        tempReplayFile = TempReplayFile.create();
+                        downloadToChannel(request, tempReplayFile.channel());
+                    } else {
+                        compressIn = sendWithDownloadTimeout(request, HttpResponse.BodyHandlers.ofByteArray());
                     }
+                } catch (Exception e) {
+                    if (isDownloadTimeout(e)) {
+                        downloadTimeouts.incrementAndGet();
+                    }
+                    e.printStackTrace();
+                    System.err.println("Download failed for replay_url: " + replayUrl);
+                    // Network/connection failure while downloading, may be worth retrying
+                    t.sendResponseHeaders(500, -1);
+                    return null;
                 }
-            } catch (Exception e) {
-                if (isDownloadTimeout(e)) {
-                    downloadTimeouts.incrementAndGet();
-                }
-                e.printStackTrace();
-                System.err.println("Download failed for replay_url: " + replayUrl);
-                // Network/connection failure while downloading, may be worth retrying
-                t.sendResponseHeaders(500, -1);
-                return null;
-            }
-            long tDownloaded = System.currentTimeMillis();
-            System.err.format("download: %dms (%s)\n", tDownloaded - tStart, replayUrl);
-            recordDownload(tDownloaded - tStart);
+                long tDownloaded = System.currentTimeMillis();
+                System.err.format("download: %dms (%s)\n", tDownloaded - tStart, replayUrl);
+                recordDownload(tDownloaded - tStart);
 
-            // Stage 2: decompress (on the fly) and parse
-            byte[] parseOut;
-            try (InputStream pi = openParseInput(compressIn)) {
-                ByteArrayOutputStream parseOutStream = new ByteArrayOutputStream();
-                new Parse(pi, parseOutStream, true);
-                parseOut = parseOutStream.toByteArray();
-            } catch (DecompressionException e) {
-                e.printStackTrace();
-                System.err.println("Decompression failed for replay_url: " + replayUrl);
-                // Corrupted/truncated replay, don't retry
-                t.sendResponseHeaders(204, -1);
-                return null;
-            } catch (Exception ex) {
-                String msg = ex.getMessage();
-                if ("given stream does not seem to contain a valid replay".equals(msg)
-                        || "FAILED_TO_UNCOMPRESS(5)".equals(msg)
-                        || "java.lang.reflect.InvocationTargetException".equals(msg)
-                        || (msg != null && msg.startsWith("invalid embedded packet size"))) {
-                    ex.printStackTrace();
-                    System.err.println("Corrupted/truncated replay for replay_url: " + replayUrl);
+                // Stage 2: decompress (on the fly) and parse. The parse
+                // stream is closed (try-with-resources) before the finally
+                // above closes the temp file.
+                byte[] parseOut;
+                try (InputStream pi = tempReplayFile != null
+                        ? openParseInput(tempReplayFile) : openParseInput(compressIn)) {
+                    ByteArrayOutputStream parseOutStream = new ByteArrayOutputStream();
+                    new Parse(pi, parseOutStream, true);
+                    parseOut = parseOutStream.toByteArray();
+                } catch (DecompressionException e) {
+                    e.printStackTrace();
+                    System.err.println("Decompression failed for replay_url: " + replayUrl);
                     // Corrupted/truncated replay, don't retry
                     t.sendResponseHeaders(204, -1);
                     return null;
+                } catch (Exception ex) {
+                    String msg = ex.getMessage();
+                    if ("given stream does not seem to contain a valid replay".equals(msg)
+                            || "FAILED_TO_UNCOMPRESS(5)".equals(msg)
+                            || "java.lang.reflect.InvocationTargetException".equals(msg)
+                            || (msg != null && msg.startsWith("invalid embedded packet size"))) {
+                        ex.printStackTrace();
+                        System.err.println("Corrupted/truncated replay for replay_url: " + replayUrl);
+                        // Corrupted/truncated replay, don't retry
+                        t.sendResponseHeaders(204, -1);
+                        return null;
+                    }
+                    ex.printStackTrace();
+                    System.err.println("Parse failed for replay_url: " + replayUrl);
+                    t.sendResponseHeaders(500, -1);
+                    return null;
                 }
-                ex.printStackTrace();
-                System.err.println("Parse failed for replay_url: " + replayUrl);
-                t.sendResponseHeaders(500, -1);
-                return null;
-            }
-            long tParsed = System.currentTimeMillis();
-            System.err.format("decompress+parse: %dms (%s)\n", tParsed - tDownloaded, replayUrl);
-            recordParse(tParsed - tDownloaded);
+                long tParsed = System.currentTimeMillis();
+                System.err.format("decompress+parse: %dms (%s)\n", tParsed - tDownloaded, replayUrl);
+                recordParse(tParsed - tDownloaded);
 
-            return parseOut;
+                return parseOut;
+            } finally {
+                if (tempReplayFile != null) {
+                    tempReplayFile.close();
+                }
+            }
+        }
+
+        // Streams the download body into the temp file's channel. Headers
+        // are bounded by the request timeout (REQUEST_TIMEOUT, set on the
+        // request); the body copy is bounded by DOWNLOAD_TIMEOUT_SECONDS
+        // from the start of the exchange, checked on every chunk. Leaves
+        // the channel rewound to position 0, ready to parse.
+        private static void downloadToChannel(HttpRequest request, FileChannel channel)
+                throws IOException, InterruptedException, TimeoutException {
+            long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(DOWNLOAD_TIMEOUT_SECONDS);
+            HttpResponse<InputStream> response;
+            try {
+                response = HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw e;
+            }
+            try (InputStream in = response.body()) {
+                byte[] buffer = new byte[64 * 1024];
+                ByteBuffer chunk = ByteBuffer.wrap(buffer);
+                int n;
+                while ((n = in.read(buffer)) != -1) {
+                    if (System.nanoTime() > deadlineNanos) {
+                        throw new TimeoutException(
+                                "download exceeded " + DOWNLOAD_TIMEOUT_SECONDS + "s for " + request.uri());
+                    }
+                    chunk.clear();
+                    chunk.limit(n);
+                    while (chunk.hasRemaining()) {
+                        channel.write(chunk);
+                    }
+                }
+            }
+            channel.position(0);
+        }
+
+        // Sends the request and waits for the full body to be held in
+        // memory, bounding the whole exchange by DOWNLOAD_TIMEOUT_SECONDS
+        // and cancelling a timed-out exchange. The request timeout alone
+        // only covers receiving headers.
+        private static <T> T sendWithDownloadTimeout(HttpRequest request, HttpResponse.BodyHandler<T> handler)
+                throws InterruptedException, ExecutionException, TimeoutException {
+            CompletableFuture<HttpResponse<T>> future = HTTP_CLIENT.sendAsync(request, handler);
+            try {
+                return future.get(DOWNLOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS).body();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw e;
+            } finally {
+                if (!future.isDone()) {
+                    future.cancel(true);
+                }
+            }
         }
 
         private static InputStream openParseInput(byte[] compressIn) throws DecompressionException {
             // Determine compression type from the first few bytes
-            byte[] header = compressIn.length >= 4 ? Arrays.copyOf(compressIn, 4) : compressIn;
+            byte[] header = Arrays.copyOf(compressIn, Math.min(compressIn.length, 4));
+            return wrapParseInput(new ByteArrayInputStream(compressIn), header);
+        }
 
-            // Wrap the downloaded bytes in the appropriate decompressing stream.
-            // Compressed streams are guarded so a failure while decompressing
-            // is distinguishable from a failure in Parse's own logic. Decompression
-            // happens lazily as Parse reads, so there's no second full in-memory
-            // copy of the decompressed replay.
+        private static InputStream openParseInput(TempReplayFile replayFile) throws IOException {
+            FileChannel channel = replayFile.channel();
+            // Sniff the first bytes, then rewind so the decompressor sees
+            // the replay from the start.
+            ByteBuffer headerBuffer = ByteBuffer.allocate(4);
+            channel.position(0);
+            while (headerBuffer.hasRemaining() && channel.read(headerBuffer) != -1) {
+            }
+            channel.position(0);
+            byte[] header = Arrays.copyOf(headerBuffer.array(), headerBuffer.position());
+            InputStream raw = new BufferedInputStream(Channels.newInputStream(channel));
+            try {
+                return wrapParseInput(raw, header);
+            } catch (IOException e) {
+                // Don't leak the channel if a decompressor constructor
+                // rejects the data.
+                try {
+                    raw.close();
+                } catch (IOException closeError) {
+                    e.addSuppressed(closeError);
+                }
+                throw e;
+            }
+        }
+
+        // Wrap the raw replay stream in the appropriate decompressing stream
+        // for its compression type. Compressed streams are guarded so a
+        // failure while decompressing is distinguishable from a failure in
+        // Parse's own logic. Decompression happens lazily as Parse reads, so
+        // there's no second full copy of the decompressed replay in memory.
+        private static InputStream wrapParseInput(InputStream raw, byte[] header) throws DecompressionException {
             try {
                 if (isZstd(header)) {
-                    return guardDecompression(
-                            new ZstdCompressorInputStream(new ByteArrayInputStream(compressIn)));
+                    return guardDecompression(new ZstdCompressorInputStream(raw));
                 } else if (isBzip2(header)) {
-                    return guardDecompression(
-                            new BZip2CompressorInputStream(new ByteArrayInputStream(compressIn)));
+                    return guardDecompression(new BZip2CompressorInputStream(raw));
                 } else {
-                    return new ByteArrayInputStream(compressIn);
+                    return raw;
                 }
             } catch (IOException e) {
                 throw new DecompressionException(e);

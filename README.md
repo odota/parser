@@ -25,3 +25,32 @@ How the advertised host is chosen, in order of precedence:
 * otherwise, the local host's address (`InetAddress.getLocalHost()`).
 
 `RETRIEVER_SECRET` is sent as the registration key.
+
+Replay storage
+----
+By default, `/blob` streams the download to a temporary file on disk and
+parses from that file, rather than holding the full replay in memory. Set
+`REPLAY_TEMP_FILE=false` to keep the downloaded replay in memory instead.
+The file is opened with NIO's
+`DELETE_ON_CLOSE`, so its bytes are held only through the open file handle
+(POSIX providers unlink it at open; Windows deletes it when the last
+handle closes). Nothing is left behind when the request finishes — on
+success and on every failure path (download timeout/failure,
+decompression and parse errors) — and the OS reclaims the space if the
+process dies, even under SIGKILL (e.g. the kernel OOM killer), where no
+cleanup code could run.
+
+* `REPLAY_TEMP_DIR` — directory for the temporary file (created if needed).
+  Defaults to `java.io.tmpdir`. Note that `/tmp` is a tmpfs (memory-backed)
+  on some systems; point this at real disk storage if reducing memory use
+  is the goal.
+* The system properties `-Dopendota.replayTempFile` and
+  `-Dopendota.replayTempDir` are equivalents and take precedence over the
+  env vars (so `-Dopendota.replayTempFile=false` selects the in-memory
+  mode). Unset, blank, or unrecognized `REPLAY_TEMP_FILE` values use the
+  default temporary-file storage.
+
+The mode in effect is reported by `/stats` as `replay_temp_file` (and
+`replay_temp_dir` when enabled). The parsed output returned by `/blob` is
+still held in memory either way; only the downloaded replay moves to disk,
+and only in the default mode.
