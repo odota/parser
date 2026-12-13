@@ -161,6 +161,15 @@ public class CreateParsedDataBlob {
     private Map<Integer, Map<Integer, Integer>> heroHealingMinuteBySlot = new HashMap<>();
     private Map<Integer, Integer> heroHealingCumBySlot = new HashMap<>();
 
+    // Streaming state for createParsedDataBlob: expanded entries are fed to
+    // populate() and the teamfight tracker as they are generated (see emit),
+    // instead of materializing an expanded list that coexists with the
+    // parsed data being built on top of it. One CreateParsedDataBlob
+    // instance serves one parse, like the precompute fields below.
+    private ParsedData blobContainer;
+    private Metadata blobMeta;
+    private TeamfightTracker teamfightTracker;
+
     // Events in (60*(k-1), 60*k] belong to bucket k so they are included in the
     // sample taken at the minute boundary 60*k
     private int minuteBucket(Integer time) {
@@ -190,39 +199,25 @@ public class CreateParsedDataBlob {
     }
 
     public ParsedData createParsedDataBlob(List<Entry> entries) {
-        long tStart = System.currentTimeMillis();
         Metadata meta = processMetadata(entries);
-        long tEnd = System.currentTimeMillis();
-        //System.err.format("metadata: %sms\n", tEnd - tStart);
 
-        tStart = System.currentTimeMillis();
-        List<Entry> expanded = processExpand(entries, meta);
-        tEnd = System.currentTimeMillis();
-        //System.err.format("expand: %sms\n", tEnd - tStart);
+        // processExpand streams each expanded entry into populate() and the
+        // teamfight tracker (see emit) as it is generated; no expanded list
+        // is materialized. The tracker attributes its buffered candidate
+        // events once every teamfight window is known (finish).
+        blobContainer = new ParsedData();
+        blobMeta = meta;
+        teamfightTracker = new TeamfightTracker(meta);
+        processExpand(entries, meta);
+        blobContainer.teamfights = teamfightTracker.finish();
 
-        tStart = System.currentTimeMillis();
-        ParsedData parsedData = processParsedData(expanded, new ParsedData(), meta);
-        tEnd = System.currentTimeMillis();
-        //System.err.format("populate: %sms\n", tEnd - tStart);
+        blobContainer.pauses = processPauses(entries);
 
-        tStart = System.currentTimeMillis();
-        parsedData.teamfights = processTeamfights(expanded, meta);
-        tEnd = System.currentTimeMillis();
-        //System.err.format("teamfights: %sms\n", tEnd - tStart);
-
-        tStart = System.currentTimeMillis();
-        parsedData.pauses = processPauses(entries);
-        tEnd = System.currentTimeMillis();
-        //System.err.format("pauses: %sms\n", tEnd - tStart);
-
-        tStart = System.currentTimeMillis();
         AllPlayersResult ap = processAllPlayers(entries, meta);
-        parsedData.radiant_gold_adv = ap.radiantGoldAdv;
-        parsedData.radiant_xp_adv = ap.radiantXpAdv;
-        tEnd = System.currentTimeMillis();
-        //System.err.format("processAllPlayers: %sms\n", tEnd - tStart);
+        blobContainer.radiant_gold_adv = ap.radiantGoldAdv;
+        blobContainer.radiant_xp_adv = ap.radiantXpAdv;
 
-        return parsedData;
+        return blobContainer;
     }
 
     private void greevilsGreed(Entry e, ParsedData container, Metadata meta) {
@@ -399,6 +394,7 @@ public class CreateParsedDataBlob {
             } else if ("kills_log".equals(e.type)) {
                 player.kills_log.add(obj);
             } else if ("deaths_log".equals(e.type)) {
+                lastDeathsLogObj = obj;
                 player.deaths_log.add(obj);
             } else if ("assists_log".equals(e.type)) {
                 player.assists_log.add(obj);
@@ -562,8 +558,14 @@ public class CreateParsedDataBlob {
     // side that did the killing
     private Map<Boolean, Map<Integer, Integer>> killGoldByTeam = new HashMap<>();
     // which death took the bucket for a given team and second, so a later
-    // death that finds it gone can be told apart from one that paid no bounty
-    private Map<String, Entry> killGoldTakenBy = new HashMap<>();
+    // death that finds it gone can be told apart from one that paid no bounty.
+    // Values are deaths_log objects: populate() now runs as each entry is
+    // expanded, so by the time a later death flags a shared bucket the
+    // earlier death's entry has been converted to (and retained as) its map.
+    private Map<String, Map<String, Object>> killGoldTakenBy = new HashMap<>();
+    // the deaths_log object most recently created by populate(), captured so
+    // handleDeathCombat can register it under lastKillGoldKey after expand
+    private Map<String, Object> lastDeathsLogObj = null;
     private String lastKillGoldKey = null;
     private boolean sharedGoldFed = false;
     private Integer wkSlot = null;
@@ -954,12 +956,12 @@ public class CreateParsedDataBlob {
             }
         }
         for (int dt : new int[] { 0, 1, -1, 2, -2 }) {
-            Entry other = killGoldTakenBy.get(receivingTeamIsRadiant + ":" + (time + dt));
+            Map<String, Object> other = killGoldTakenBy.get(receivingTeamIsRadiant + ":" + (time + dt));
             if (other != null) {
                 // another death on this side already took the bucket: that one
                 // reads the whole payout and this one reads 0, so neither number
                 // stands on its own. Their sum still does, and both say so
-                other.gold_fed_shared = true;
+                other.put("gold_fed_shared", Boolean.TRUE);
                 sharedGoldFed = true;
                 break;
             }
@@ -981,8 +983,9 @@ public class CreateParsedDataBlob {
         return null;
     }
 
-    private List<Entry> processExpand(List<Entry> entries, Metadata meta) {
-        List<Entry> output = new ArrayList<>();
+    // Streams expanded entries into populate()/the teamfight tracker via
+    // expand()/expandOwned() instead of collecting them into a list.
+    private void processExpand(List<Entry> entries, Metadata meta) {
         precomputeReincarnations(entries, meta);
         precomputeMinuteSeries(entries, meta);
         precomputeSmokeWindows(entries, meta);
@@ -993,108 +996,108 @@ public class CreateParsedDataBlob {
 
             switch (type) {
                 case "DOTA_COMBATLOG_DAMAGE":
-                    handleDamageCombat(e, output, meta);
+                    handleDamageCombat(e, meta);
                     break;
                 case "DOTA_COMBATLOG_HEAL":
-                    handleHeal(e, output, meta);
+                    handleHeal(e, meta);
                     break;
                 case "DOTA_COMBATLOG_DEATH":
-                    handleDeathCombat(e, output, meta);
+                    handleDeathCombat(e, meta);
                     break;
                 case "DOTA_COMBATLOG_ABILITY":
-                    handleAbility(e, output, meta);
+                    handleAbility(e, meta);
                     break;
                 case "DOTA_ABILITY_LEVEL":
-                    handleAbilityLevel(e, output, meta);
+                    handleAbilityLevel(e, meta);
                     break;
                 case "DOTA_COMBATLOG_ITEM":
-                    handleItemUse(e, output, meta);
+                    handleItemUse(e, meta);
                     break;
                 case "DOTA_COMBATLOG_GOLD":
-                    handleGold(e, output, meta);
+                    handleGold(e, meta);
                     break;
                 case "DOTA_COMBATLOG_XP":
-                    handleXp(e, output, meta);
+                    handleXp(e, meta);
                     break;
                 case "DOTA_COMBATLOG_PURCHASE":
-                    handlePurchase(e, output, meta);
+                    handlePurchase(e, meta);
                     break;
                 case "DOTA_COMBATLOG_BUYBACK":
-                    handleBuyback(e, output, meta);
+                    handleBuyback(e, meta);
                     break;
                 case "DOTA_COMBATLOG_MULTIKILL":
-                    handleMultikill(e, output, meta);
+                    handleMultikill(e, meta);
                     break;
                 case "DOTA_COMBATLOG_KILLSTREAK":
-                    handleKillstreak(e, output, meta);
+                    handleKillstreak(e, meta);
                     break;
                 case "pings":
-                    handlePings(e, output, meta);
+                    handlePings(e, meta);
                     break;
                 case "actions":
-                    handleActions(e, output, meta);
+                    handleActions(e, meta);
                     break;
                 case "CHAT_MESSAGE_RUNE_PICKUP":
-                    handleRunePickup(e, output, meta);
+                    handleRunePickup(e, meta);
                     break;
                 case "CHAT_MESSAGE_RECONNECT":
-                    handleReconnect(e, output, meta);
+                    handleReconnect(e, meta);
                     break;
                 case "CHAT_MESSAGE_DISCONNECT_WAIT_FOR_RECONNECT":
-                    handleDisconnect(e, output, meta);
+                    handleDisconnect(e, meta);
                     break;
                 case "CHAT_MESSAGE_FIRSTBLOOD":
-                    handleFirstblood(e, output, meta);
+                    handleFirstblood(e, meta);
                     break;
                 case "CHAT_MESSAGE_AEGIS":
-                    handleAegis(e, output, meta);
+                    handleAegis(e, meta);
                     break;
                 case "CHAT_MESSAGE_AEGIS_STOLEN":
-                    handleAegisStolen(e, output, meta);
+                    handleAegisStolen(e, meta);
                     break;
                 case "CHAT_MESSAGE_DENIED_AEGIS":
-                    handleAegisDenied(e, output, meta);
+                    handleAegisDenied(e, meta);
                     break;
                 case "CHAT_MESSAGE_ROSHAN_KILL":
-                    handleRoshanKill(e, output, meta);
+                    handleRoshanKill(e, meta);
                     break;
                 case "CHAT_MESSAGE_MINIBOSS_KILL":
-                    handleMinibossKill(e, output, meta);
+                    handleMinibossKill(e, meta);
                     break;
                 case "CHAT_MESSAGE_COURIER_LOST":
-                    handleCourierLost(e, output, meta);
+                    handleCourierLost(e, meta);
                     break;
                 case "chat":
-                    expand(e, output, meta);
+                    expand(e, meta);
                     break;
                 case "chatwheel":
-                    expand(e, output, meta);
+                    expand(e, meta);
                     break;
                 case "interval":
-                    handleInterval(e, output, meta);
+                    handleInterval(e, meta);
                     break;
                 case "obs":
-                    handleObs(e, output, meta);
+                    handleObs(e, meta);
                     break;
                 case "sen":
-                    handleSen(e, output, meta);
+                    handleSen(e, meta);
                     break;
                 case "obs_left":
-                    handleObsLeft(e, output, meta);
+                    handleObsLeft(e, meta);
                     break;
                 case "sen_left":
-                    handleSenLeft(e, output, meta);
+                    handleSenLeft(e, meta);
                     break;
                 case "epilogue":
                 case "player_slot":
                 case "cosmetics":
-                    expand(e, output, meta);
+                    expand(e, meta);
                     break;
                 case "neutral_token":
-                    handleNeutralToken(e, output, meta);
+                    handleNeutralToken(e, meta);
                     break;
                 case "neutral_item_history":
-                    expand(e, output, meta);
+                    expand(e, meta);
                     break;
                 default:
                     // System.err.println("expand: (WARNING) new entry type " + e.type);
@@ -1105,7 +1108,7 @@ public class CreateParsedDataBlob {
         // emitted after the loop because each assist is paired with its death by
         // the tick both counters moved, which the pre-scan resolves in full
         for (Entry assist : assistLog) {
-            expand(assist, output, meta);
+            expand(assist, meta);
         }
         if (unpairedKills > 0) {
             System.err.format("kills_log: %s credited kills had no tower or creep death on their tick\n",
@@ -1116,11 +1119,9 @@ public class CreateParsedDataBlob {
                     + " more deaths than could be told apart\n",
                     ambiguousAssists, assistLog.size());
         }
-
-        return output;
     }
 
-    private void handleDamageCombat(Entry e, List<Entry> output, Metadata meta) {
+    private void handleDamageCombat(Entry e, Metadata meta) {
         String unit = e.sourcename;
         String key = computeIllusionString(e.targetname, e.targetillusion);
         String inflictor = translate(e.inflictor);
@@ -1131,7 +1132,7 @@ public class CreateParsedDataBlob {
         damage.unit = unit;
         damage.key = key;
         damage.type = "damage";
-        expand(damage, output, meta);
+        expandOwned(damage, meta);
 
         if (e.targethero != null && e.targethero &&
                 (e.targetillusion == null || !e.targetillusion)) {
@@ -1142,14 +1143,14 @@ public class CreateParsedDataBlob {
             damageTaken.unit = key;
             damageTaken.key = unit;
             damageTaken.type = "damage_taken";
-            expand(damageTaken, output, meta);
+            expandOwned(damageTaken, meta);
 
             Entry damageTargets = new Entry();
             damageTargets.value = e.value;
             damageTargets.unit = unit;
             damageTargets.key = "[\"" + inflictor + "\",\"" + translate(e.targetname) + "\"]";
             damageTargets.type = "damage_targets";
-            expand(damageTargets, output, meta);
+            expandOwned(damageTargets, meta);
 
             Entry heroHits = new Entry();
             heroHits.time = e.time;
@@ -1157,7 +1158,7 @@ public class CreateParsedDataBlob {
             heroHits.unit = unit;
             heroHits.key = inflictor;
             heroHits.type = "hero_hits";
-            expand(heroHits, output, meta);
+            expandOwned(heroHits, meta);
 
             if (!key.equals(unit)) {
                 Entry damageInflictor = new Entry();
@@ -1166,7 +1167,7 @@ public class CreateParsedDataBlob {
                 damageInflictor.unit = unit;
                 damageInflictor.key = inflictor;
                 damageInflictor.type = "damage_inflictor";
-                expand(damageInflictor, output, meta);
+                expandOwned(damageInflictor, meta);
 
                 Entry maxHeroHit = new Entry();
                 maxHeroHit.type = "max_hero_hit";
@@ -1176,7 +1177,7 @@ public class CreateParsedDataBlob {
                 maxHeroHit.unit = unit;
                 maxHeroHit.key = key;
                 maxHeroHit.value = e.value;
-                expand(maxHeroHit, output, meta);
+                expandOwned(maxHeroHit, meta);
 
                 if (e.sourcename != null && e.sourcename.contains("npc_dota_hero_")) {
                     Entry damageInflictorReceived = new Entry();
@@ -1185,23 +1186,23 @@ public class CreateParsedDataBlob {
                     damageInflictorReceived.type = "damage_inflictor_received";
                     damageInflictorReceived.unit = key;
                     damageInflictorReceived.key = inflictor;
-                    expand(damageInflictorReceived, output, meta);
+                    expandOwned(damageInflictorReceived, meta);
                 }
             }
         }
     }
 
-    private void handleHeal(Entry e, List<Entry> output, Metadata meta) {
+    private void handleHeal(Entry e, Metadata meta) {
         Entry heal = shallowCopy(e);
         heal.time = e.time;
         heal.value = e.value;
         heal.unit = e.sourcename;
         heal.key = computeIllusionString(e.targetname, e.targetillusion);
         heal.type = "healing";
-        expand(heal, output, meta);
+        expandOwned(heal, meta);
     }
 
-    private void handleDeathCombat(Entry e, List<Entry> output, Metadata meta) {
+    private void handleDeathCombat(Entry e, Metadata meta) {
         String unit = e.sourcename;
         String key = computeIllusionString(e.targetname, e.targetillusion);
 
@@ -1213,7 +1214,7 @@ public class CreateParsedDataBlob {
             buildingKill.type = "building_kill";
             buildingKill.unit = unit;
             buildingKill.key = key;
-            expand(buildingKill, output, meta);
+            expandOwned(buildingKill, meta);
         }
 
         if (consumeReincarnationDeath(meta.hero_to_slot.get(key), e.time)) {
@@ -1243,9 +1244,15 @@ public class CreateParsedDataBlob {
                     victimPlayerSlot == null ? null : !isRadiant(victimPlayerSlot), e.time);
             deathLog.gold_fed_shared = sharedGoldFed ? Boolean.TRUE : null;
             deathLog.time_dead = lookupTimeDead(victimSlot, e.time);
-            Entry emitted = expand(deathLog, output, meta);
+            lastDeathsLogObj = null;
+            expandOwned(deathLog, meta);
             if (lastKillGoldKey != null) {
-                killGoldTakenBy.put(lastKillGoldKey, emitted);
+                // populate() created this death's deaths_log object during
+                // expand (a sentinel stands in if the slot was invalid and
+                // none was created, preserving shared-flagging for later
+                // deaths in the same second)
+                killGoldTakenBy.put(lastKillGoldKey,
+                        lastDeathsLogObj != null ? lastDeathsLogObj : new HashMap<>());
             }
         }
 
@@ -1281,14 +1288,14 @@ public class CreateParsedDataBlob {
                 killLog.smoke = true;
             }
             killLog.type = "kills_log";
-            expand(killLog, output, meta);
+            expandOwned(killLog, meta);
 
             Entry killedBy = new Entry();
             killedBy.time = e.time;
             killedBy.unit = key;
             killedBy.key = unit;
             killedBy.type = "killed_by";
-            expand(killedBy, output, meta);
+            expandOwned(killedBy, meta);
         }
 
         Entry killed = shallowCopy(e);
@@ -1300,16 +1307,16 @@ public class CreateParsedDataBlob {
         killed.tracked_death = e.tracked_death;
         killed.tracked_sourcename = e.tracked_sourcename;
         killed.greevils_greed_stack = e.greevils_greed_stack;
-        expand(killed, output, meta);
+        expandOwned(killed, meta);
     }
 
-    private void handleAbility(Entry e, List<Entry> output, Metadata meta) {
+    private void handleAbility(Entry e, Metadata meta) {
         Entry abilityUse = new Entry();
         abilityUse.time = e.time;
         abilityUse.unit = e.attackername;
         abilityUse.key = translate(e.inflictor);
         abilityUse.type = "ability_uses";
-        expand(abilityUse, output, meta);
+        expandOwned(abilityUse, meta);
 
         if (e.targethero != null && e.targethero &&
                 (e.targetillusion == null || !e.targetillusion)) {
@@ -1318,50 +1325,50 @@ public class CreateParsedDataBlob {
             abilityTarget.unit = e.attackername;
             abilityTarget.key = "[\"" + translate(e.inflictor) + "\",\"" + translate(e.targetname) + "\"]";
             abilityTarget.type = "ability_targets";
-            expand(abilityTarget, output, meta);
+            expandOwned(abilityTarget, meta);
         }
     }
 
-    private void handleAbilityLevel(Entry e, List<Entry> output, Metadata meta) {
+    private void handleAbilityLevel(Entry e, Metadata meta) {
         Entry abilityLevel = new Entry();
         abilityLevel.time = e.time;
         abilityLevel.unit = e.targetname;
         abilityLevel.level = e.abilitylevel;
         abilityLevel.key = translate(e.valuename);
         abilityLevel.type = "ability_levels";
-        expand(abilityLevel, output, meta);
+        expandOwned(abilityLevel, meta);
     }
 
-    private void handleItemUse(Entry e, List<Entry> output, Metadata meta) {
+    private void handleItemUse(Entry e, Metadata meta) {
         Entry itemUse = new Entry();
         itemUse.time = e.time;
         itemUse.unit = e.attackername;
         itemUse.key = translate(e.inflictor);
         itemUse.type = "item_uses";
-        expand(itemUse, output, meta);
+        expandOwned(itemUse, meta);
     }
 
-    private void handleGold(Entry e, List<Entry> output, Metadata meta) {
+    private void handleGold(Entry e, Metadata meta) {
         Entry goldReason = new Entry();
         goldReason.time = e.time;
         goldReason.value = e.value;
         goldReason.unit = e.targetname;
         goldReason.key = String.valueOf(e.gold_reason);
         goldReason.type = "gold_reasons";
-        expand(goldReason, output, meta);
+        expandOwned(goldReason, meta);
     }
 
-    private void handleXp(Entry e, List<Entry> output, Metadata meta) {
+    private void handleXp(Entry e, Metadata meta) {
         Entry xpReason = new Entry();
         xpReason.time = e.time;
         xpReason.value = e.value;
         xpReason.unit = e.targetname;
         xpReason.key = String.valueOf(e.xp_reason);
         xpReason.type = "xp_reasons";
-        expand(xpReason, output, meta);
+        expandOwned(xpReason, meta);
     }
 
-    private void handlePurchase(Entry e, List<Entry> output, Metadata meta) {
+    private void handlePurchase(Entry e, Metadata meta) {
         String unit = e.targetname;
         String key = translate(e.valuename);
 
@@ -1372,7 +1379,7 @@ public class CreateParsedDataBlob {
         purchase.key = key;
         purchase.charges = e.charges;
         purchase.type = "purchase";
-        expand(purchase, output, meta);
+        expandOwned(purchase, meta);
 
         if (key != null && !key.startsWith("recipe_")) {
             Entry purchaseLog = new Entry();
@@ -1382,143 +1389,143 @@ public class CreateParsedDataBlob {
             purchaseLog.key = key;
             purchaseLog.charges = e.charges;
             purchaseLog.type = "purchase_log";
-            expand(purchaseLog, output, meta);
+            expandOwned(purchaseLog, meta);
         }
     }
 
-    private void handleBuyback(Entry e, List<Entry> output, Metadata meta) {
+    private void handleBuyback(Entry e, Metadata meta) {
         Entry buyback = new Entry();
         buyback.time = e.time;
         buyback.slot = e.value;
         buyback.type = "buyback_log";
-        expand(buyback, output, meta);
+        expandOwned(buyback, meta);
     }
 
-    private void handleMultikill(Entry e, List<Entry> output, Metadata meta) {
+    private void handleMultikill(Entry e, Metadata meta) {
         Entry multikill = new Entry();
         multikill.time = e.time;
         multikill.value = 1;
         multikill.unit = e.attackername;
         multikill.key = String.valueOf(e.value);
         multikill.type = "multi_kills";
-        expand(multikill, output, meta);
+        expandOwned(multikill, meta);
     }
 
-    private void handleKillstreak(Entry e, List<Entry> output, Metadata meta) {
+    private void handleKillstreak(Entry e, Metadata meta) {
         Entry killstreak = new Entry();
         killstreak.time = e.time;
         killstreak.value = 1;
         killstreak.unit = e.attackername;
         killstreak.key = String.valueOf(e.value);
         killstreak.type = "kill_streaks";
-        expand(killstreak, output, meta);
+        expandOwned(killstreak, meta);
     }
 
-    private void handlePings(Entry e, List<Entry> output, Metadata meta) {
+    private void handlePings(Entry e, Metadata meta) {
         Entry ping = new Entry();
         ping.time = e.time;
         ping.type = "pings";
         ping.slot = e.slot;
         ping.key = "0";
-        expand(ping, output, meta);
+        expandOwned(ping, meta);
     }
 
-    private void handleActions(Entry e, List<Entry> output, Metadata meta) {
+    private void handleActions(Entry e, Metadata meta) {
         Entry action = new Entry();
         action.time = e.time;
         action.type = e.type;
         action.slot = e.slot;
         action.key = e.key;
         action.value = 1;
-        expand(action, output, meta);
+        expandOwned(action, meta);
     }
 
-    private void handleRunePickup(Entry e, List<Entry> output, Metadata meta) {
+    private void handleRunePickup(Entry e, Metadata meta) {
         Entry rune = new Entry();
         rune.time = e.time;
         rune.value = 1;
         rune.type = "runes";
         rune.slot = e.player1;
         rune.key = String.valueOf(e.value);
-        expand(rune, output, meta);
+        expandOwned(rune, meta);
 
         Entry runeLog = new Entry();
         runeLog.time = e.time;
         runeLog.key = String.valueOf(e.value);
         runeLog.slot = e.player1;
         runeLog.type = "runes_log";
-        expand(runeLog, output, meta);
+        expandOwned(runeLog, meta);
     }
 
-    private void handleReconnect(Entry e, List<Entry> output, Metadata meta) {
+    private void handleReconnect(Entry e, Metadata meta) {
         Entry reconnect = new Entry();
         reconnect.time = e.time;
         reconnect.type = "connection_log";
         reconnect.slot = e.player1;
         reconnect.event = "reconnect";
-        expand(reconnect, output, meta);
+        expandOwned(reconnect, meta);
     }
 
-    private void handleDisconnect(Entry e, List<Entry> output, Metadata meta) {
+    private void handleDisconnect(Entry e, Metadata meta) {
         Entry disconnect = new Entry();
         disconnect.time = e.time;
         disconnect.type = "connection_log";
         disconnect.slot = e.player1;
         disconnect.event = "disconnect";
-        expand(disconnect, output, meta);
+        expandOwned(disconnect, meta);
     }
 
-    private void handleFirstblood(Entry e, List<Entry> output, Metadata meta) {
+    private void handleFirstblood(Entry e, Metadata meta) {
         Entry firstblood = new Entry();
         firstblood.time = e.time;
         firstblood.type = e.type;
         firstblood.slot = e.player1;
         firstblood.key = String.valueOf(e.player2);
-        expand(firstblood, output, meta);
+        expandOwned(firstblood, meta);
     }
 
-    private void handleAegis(Entry e, List<Entry> output, Metadata meta) {
+    private void handleAegis(Entry e, Metadata meta) {
         Entry aegis = new Entry();
         aegis.time = e.time;
         aegis.type = e.type;
         aegis.slot = e.player1;
-        expand(aegis, output, meta);
+        expandOwned(aegis, meta);
     }
 
-    private void handleAegisStolen(Entry e, List<Entry> output, Metadata meta) {
+    private void handleAegisStolen(Entry e, Metadata meta) {
         Entry aegisStolen = new Entry();
         aegisStolen.time = e.time;
         aegisStolen.type = e.type;
         aegisStolen.slot = e.player1;
-        expand(aegisStolen, output, meta);
+        expandOwned(aegisStolen, meta);
     }
 
-    private void handleAegisDenied(Entry e, List<Entry> output, Metadata meta) {
+    private void handleAegisDenied(Entry e, Metadata meta) {
         Entry aegisDenied = new Entry();
         aegisDenied.time = e.time;
         aegisDenied.type = e.type;
         aegisDenied.slot = e.player1;
-        expand(aegisDenied, output, meta);
+        expandOwned(aegisDenied, meta);
     }
 
-    private void handleRoshanKill(Entry e, List<Entry> output, Metadata meta) {
+    private void handleRoshanKill(Entry e, Metadata meta) {
         Entry roshanKill = new Entry();
         roshanKill.time = e.time;
         roshanKill.type = e.type;
         roshanKill.team = e.player1;
-        expand(roshanKill, output, meta);
+        expandOwned(roshanKill, meta);
     }
 
-    private void handleMinibossKill(Entry e, List<Entry> output, Metadata meta) {
+    private void handleMinibossKill(Entry e, Metadata meta) {
         Entry minibossKill = new Entry();
         minibossKill.time = e.time;
         minibossKill.type = e.type;
         minibossKill.slot = e.player1;
         minibossKill.team = e.value;
-        expand(minibossKill, output, meta);
+        expandOwned(minibossKill, meta);
     }
 
-    private void handleCourierLost(Entry e, List<Entry> output, Metadata meta) {
+    private void handleCourierLost(Entry e, Metadata meta) {
         Integer team;
         Integer killer;
 
@@ -1542,10 +1549,10 @@ public class CreateParsedDataBlob {
         courierLost.value = e.value;
         courierLost.killer = killer;
         courierLost.team = team;
-        expand(courierLost, output, meta);
+        expandOwned(courierLost, meta);
     }
 
-    private void handleObs(Entry e, List<Entry> output, Metadata meta) {
+    private void handleObs(Entry e, Metadata meta) {
         if (e.x != null && e.y != null) {
             Entry obs = shallowCopy(e);
             obs.time = e.time;
@@ -1555,7 +1562,7 @@ public class CreateParsedDataBlob {
             obs.y = e.y;
             obs.type = "obs";
             obs.posData = true;
-            expand(obs, output, meta);
+            expandOwned(obs, meta);
         }
 
         Entry obsLog = shallowCopy(e);
@@ -1563,10 +1570,10 @@ public class CreateParsedDataBlob {
         obsLog.slot = e.slot;
         obsLog.key = e.key;
         obsLog.type = "obs_log";
-        expand(obsLog, output, meta);
+        expandOwned(obsLog, meta);
     }
 
-    private void handleSen(Entry e, List<Entry> output, Metadata meta) {
+    private void handleSen(Entry e, Metadata meta) {
         if (e.x != null && e.y != null) {
             Entry sen = shallowCopy(e);
             sen.time = e.time;
@@ -1576,7 +1583,7 @@ public class CreateParsedDataBlob {
             sen.y = e.y;
             sen.type = "sen";
             sen.posData = true;
-            expand(sen, output, meta);
+            expandOwned(sen, meta);
         }
 
         Entry senLog = shallowCopy(e);
@@ -1584,39 +1591,39 @@ public class CreateParsedDataBlob {
         senLog.slot = e.slot;
         senLog.key = e.key;
         senLog.type = "sen_log";
-        expand(senLog, output, meta);
+        expandOwned(senLog, meta);
     }
 
-    private void handleObsLeft(Entry e, List<Entry> output, Metadata meta) {
+    private void handleObsLeft(Entry e, Metadata meta) {
         Entry obsLeft = shallowCopy(e);
         obsLeft.time = e.time;
         obsLeft.slot = e.slot;
         obsLeft.key = e.key;
         obsLeft.type = "obs_left_log";
-        expand(obsLeft, output, meta);
+        expandOwned(obsLeft, meta);
     }
 
-    private void handleSenLeft(Entry e, List<Entry> output, Metadata meta) {
+    private void handleSenLeft(Entry e, Metadata meta) {
         Entry senLeft = shallowCopy(e);
         senLeft.time = e.time;
         senLeft.slot = e.slot;
         senLeft.key = e.key;
         senLeft.type = "sen_left_log";
-        expand(senLeft, output, meta);
+        expandOwned(senLeft, meta);
     }
 
-    private void handleNeutralToken(Entry e, List<Entry> output, Metadata meta) {
+    private void handleNeutralToken(Entry e, Metadata meta) {
         Entry neutralToken = shallowCopy(e);
         neutralToken.time = e.time;
         neutralToken.slot = e.slot;
         neutralToken.key = e.key;
         neutralToken.type = "neutral_tokens_log";
-        expand(neutralToken, output, meta);
+        expandOwned(neutralToken, meta);
     }
 
-    private void handleInterval(Entry e, List<Entry> output, Metadata meta) {
+    private void handleInterval(Entry e, Metadata meta) {
         if (e.time >= 0) {
-            expand(e, output, meta);
+            expand(e, meta);
 
             String[] fields = { "stuns", "life_state", "obs_placed", "sen_placed",
                     "creeps_stacked", "camps_stacked", "rune_pickups", "randomed",
@@ -1681,38 +1688,38 @@ public class CreateParsedDataBlob {
                         throw new RuntimeException("expand: unhandled interval field " + field);
                 }
 
-                expand(fieldEntry, output, meta);
+                expandOwned(fieldEntry, meta);
             }
 
             if (e.time % 60 == 0) {
-                addIntervalData(e, output, meta, "times", e.time);
-                addIntervalData(e, output, meta, "gold_t", e.gold);
-                addIntervalData(e, output, meta, "xp_t", e.xp);
-                addIntervalData(e, output, meta, "lh_t", e.lh);
-                addIntervalData(e, output, meta, "dn_t", e.denies);
+                addIntervalData(e, meta, "times", e.time);
+                addIntervalData(e, meta, "gold_t", e.gold);
+                addIntervalData(e, meta, "xp_t", e.xp);
+                addIntervalData(e, meta, "lh_t", e.lh);
+                addIntervalData(e, meta, "dn_t", e.denies);
                 if (e.networth != null) {
                     // not present in old replays; leave the array empty rather than filling with nulls
-                    addIntervalData(e, output, meta, "networth_t", e.networth);
+                    addIntervalData(e, meta, "networth_t", e.networth);
                 }
                 if (e.camps_stacked != null) {
                     // not present in old replays; leave the array empty rather than filling with nulls
-                    addIntervalData(e, output, meta, "camps_stacked_t", e.camps_stacked);
+                    addIntervalData(e, meta, "camps_stacked_t", e.camps_stacked);
                 }
                 if (e.tower_damage != null) {
                     // not present in old replays; leave the array empty rather than filling with nulls
-                    addIntervalData(e, output, meta, "tower_damage_t", e.tower_damage);
+                    addIntervalData(e, meta, "tower_damage_t", e.tower_damage);
                 }
                 int minuteIdx = e.time / 60;
                 if (e.hero_damage != null) {
                     // the game's own hero damage counter; not present in old replays,
                     // which leave the array empty rather than filling with nulls
-                    addIntervalData(e, output, meta, "hero_damage_t", e.hero_damage);
+                    addIntervalData(e, meta, "hero_damage_t", e.hero_damage);
                 }
                 int healCum = heroHealingCumBySlot.getOrDefault(e.slot, 0)
                         + heroHealingMinuteBySlot.getOrDefault(e.slot, Collections.emptyMap())
                                 .getOrDefault(minuteIdx, 0);
                 heroHealingCumBySlot.put(e.slot, healCum);
-                addIntervalData(e, output, meta, "hero_healing_t", healCum);
+                addIntervalData(e, meta, "hero_healing_t", healCum);
             }
         }
 
@@ -1723,11 +1730,11 @@ public class CreateParsedDataBlob {
             lanePos.type = "lane_pos";
             lanePos.key = "[" + Math.round(e.x) + "," + Math.round(e.y) + "]";
             lanePos.posData = true;
-            expand(lanePos, output, meta);
+            expandOwned(lanePos, meta);
         }
     }
 
-    private void addIntervalData(Entry e, List<Entry> output, Metadata meta,
+    private void addIntervalData(Entry e, Metadata meta,
             String type, Integer value) {
         Entry interval = new Entry();
         interval.time = e.time;
@@ -1735,10 +1742,14 @@ public class CreateParsedDataBlob {
         interval.interval = true;
         interval.type = type;
         interval.value = value;
-        expand(interval, output, meta);
+        expandOwned(interval, meta);
     }
 
-    private Entry expand(Entry e, List<Entry> output, Metadata meta) {
+    // Rounds coordinates, derives the position key, and resolves the slot
+    // the entry belongs to. Mutates e's coordinates/key, as expand always
+    // has; slot/player_slot are left for the caller to stamp (on the entry
+    // itself, or on its clone).
+    private Integer prepareExpand(Entry e, Metadata meta) {
         if (e.x != null) {
             e.x = Math.round(e.x * 10.0) / 10.0f;
         }
@@ -1753,14 +1764,42 @@ public class CreateParsedDataBlob {
             e.key = "[" + Math.round(e.x) + "," + Math.round(e.y) + "]";
         }
 
-        Integer slot = e.slot != null ? e.slot : meta.hero_to_slot.get(e.unit);
-        Integer playerSlot = slot != null ? meta.slot_to_player_slot.get(slot) : null;
+        return e.slot != null ? e.slot : meta.hero_to_slot.get(e.unit);
+    }
+
+    private Integer playerSlotFor(Integer slot, Metadata meta) {
+        return slot != null ? meta.slot_to_player_slot.get(slot) : null;
+    }
+
+    // Feeds one expanded entry to its consumers, in the order the former
+    // two-phase design did per entry: populate() first, then teamfights.
+    private void emit(Entry e) {
+        populate(e, blobContainer, blobMeta);
+        teamfightTracker.accept(e);
+    }
+
+    // For entries the caller does not own (original parse entries, assists):
+    // stamp slot/player_slot on a clone and emit that, leaving the
+    // original's slot fields untouched.
+    private Entry expand(Entry e, Metadata meta) {
+        Integer slot = prepareExpand(e, meta);
 
         Entry expanded = shallowCopy(e);
         expanded.slot = slot;
-        expanded.player_slot = playerSlot;
-        output.add(expanded);
+        expanded.player_slot = playerSlotFor(slot, meta);
+        emit(expanded);
         return expanded;
+    }
+
+    // For entries created by the expand handlers themselves (fresh or
+    // shallow-copied from a combat entry solely for expansion): stamp and
+    // emit the entry itself instead of cloning it a second time.
+    private Entry expandOwned(Entry e, Metadata meta) {
+        Integer slot = prepareExpand(e, meta);
+        e.slot = slot;
+        e.player_slot = playerSlotFor(slot, meta);
+        emit(e);
+        return e;
     }
 
     private Metadata processMetadata(List<Entry> entries) {
@@ -1786,13 +1825,6 @@ public class CreateParsedDataBlob {
         return meta;
     }
 
-    private ParsedData processParsedData(List<Entry> entries, ParsedData container, Metadata meta) {
-        for (Entry e : entries) {
-            populate(e, container, meta);
-        }
-        return container;
-    }
-
     private List<Pause> processPauses(List<Entry> entries) {
         List<Pause> pauses = new ArrayList<>();
 
@@ -1811,19 +1843,37 @@ public class CreateParsedDataBlob {
         return pauses;
     }
 
-    // Entry types the per-teamfight loop below reacts to; everything else is skipped up front.
+    // Entry types buffered for per-teamfight attribution in TeamfightTracker.finish().
     private static final Set<String> TEAMFIGHT_ENTRY_TYPES = new HashSet<>(Arrays.asList(
             "killed", "buyback_log", "damage", "healing", "gold_reasons", "xp_reasons",
             "ability_uses", "item_uses"));
 
-    private List<Teamfight> processTeamfights(List<Entry> entries, Metadata meta) {
-        Teamfight currTeamfight = null;
-        List<Teamfight> teamfights = new ArrayList<>();
-        Map<Integer, Map<Integer, Entry>> intervalState = new HashMap<>();
-        int teamfightCooldown = 15;
-        Map<String, Integer> heroToSlot = meta.hero_to_slot;
+    // Compact stand-in for a teamfight-relevant expanded entry, buffered
+    // until finish() can attribute it: only the fields attribution reads.
+    private record TfEvent(String type, Integer time, Integer slot, Integer playerSlot, String key,
+            Integer value, Boolean targethero, Boolean targetillusion) {
+    }
 
-        for (Entry e : entries) {
+    // Teamfight detection/attribution, fed each expanded entry as it is
+    // generated (see emit) instead of rescanning a materialized expanded
+    // list. Window detection and interval-state collection run streaming in
+    // accept(), exactly as the first loop of the former processTeamfights
+    // did; candidate events are buffered as TfEvents and attributed in
+    // finish(), once every window is known -- the same attribution the
+    // former final loop over the expanded list performed, in the same order.
+    private final class TeamfightTracker {
+        private Teamfight currTeamfight = null;
+        private final List<Teamfight> teamfights = new ArrayList<>();
+        private final Map<Integer, Map<Integer, Entry>> intervalState = new HashMap<>();
+        private final List<TfEvent> buffered = new ArrayList<>();
+        private final int teamfightCooldown = 15;
+        private final Metadata meta;
+
+        TeamfightTracker(Metadata meta) {
+            this.meta = meta;
+        }
+
+        void accept(Entry e) {
             if ("killed".equals(e.type) && e.targethero != null && e.targethero && e.targetillusion != null
                     && !e.targetillusion) {
                 if (currTeamfight == null) {
@@ -1853,102 +1903,115 @@ public class CreateParsedDataBlob {
                     currTeamfight = null;
                 }
             }
+
+            if (TEAMFIGHT_ENTRY_TYPES.contains(e.type)) {
+                buffered.add(new TfEvent(e.type, e.time, e.slot, e.player_slot, e.key, e.value,
+                        e.targethero, e.targetillusion));
+            }
         }
 
-        teamfights = teamfights.stream()
-                .filter(tf -> tf.deaths >= 3)
-                .collect(Collectors.toList());
+        List<Teamfight> finish() {
+            List<Teamfight> result = teamfights.stream()
+                    .filter(tf -> tf.deaths >= 3)
+                    .collect(Collectors.toList());
 
-        for (Teamfight tf : teamfights) {
-            for (int ind = 0; ind < tf.players.size(); ind++) {
-                if (intervalState.containsKey(tf.start) && intervalState.get(tf.start).containsKey(ind) &&
-                        intervalState.containsKey(tf.end) && intervalState.get(tf.end).containsKey(ind)) {
-                    tf.players.get(ind).xp_start = intervalState.get(tf.start).get(ind).xp;
-                    tf.players.get(ind).xp_end = intervalState.get(tf.end).get(ind).xp;
+            for (Teamfight tf : result) {
+                for (int ind = 0; ind < tf.players.size(); ind++) {
+                    if (intervalState.containsKey(tf.start) && intervalState.get(tf.start).containsKey(ind) &&
+                            intervalState.containsKey(tf.end) && intervalState.get(tf.end).containsKey(ind)) {
+                        tf.players.get(ind).xp_start = intervalState.get(tf.start).get(ind).xp;
+                        tf.players.get(ind).xp_end = intervalState.get(tf.end).get(ind).xp;
+                    }
                 }
             }
-        }
 
-        for (Entry e : entries) {
-            if (!TEAMFIGHT_ENTRY_TYPES.contains(e.type)) {
-                continue;
-            }
-            for (Teamfight tf : teamfights) {
-                if (e.time >= tf.start && e.time <= tf.end) {
-                    if ("killed".equals(e.type) && e.targethero != null && e.targethero &&
-                            (e.targetillusion == null || !e.targetillusion)) {
+            Map<String, Integer> heroToSlot = meta.hero_to_slot;
+            for (TfEvent ev : buffered) {
+                for (Teamfight tf : result) {
+                    if (ev.time() >= tf.start && ev.time() <= tf.end) {
+                        if ("killed".equals(ev.type()) && ev.targethero() != null && ev.targethero() &&
+                                (ev.targetillusion() == null || !ev.targetillusion())) {
 
-                        populateTeamfight(e, tf, meta);
+                            // populateTeamfight reads only type/slot/key of its
+                            // entry (time is set for completeness); killed
+                            // events are few, so a transient entry is fine here
+                            Entry killed = new Entry();
+                            killed.time = ev.time();
+                            killed.slot = ev.slot();
+                            killed.type = ev.type();
+                            killed.key = ev.key();
+                            populateTeamfight(killed, tf, meta);
 
-                        Integer slot = heroToSlot.get(e.key);
-                        if (slot != null && intervalState.containsKey(e.time) &&
-                                intervalState.get(e.time).containsKey(slot)) {
+                            Integer slot = heroToSlot.get(ev.key());
+                            if (slot != null && intervalState.containsKey(ev.time()) &&
+                                    intervalState.get(ev.time()).containsKey(slot)) {
 
-                            Entry intervalEntry = intervalState.get(e.time).get(slot);
-                            if (intervalEntry.x != null && intervalEntry.y != null) {
-                                Entry deathPos = new Entry();
-                                deathPos.time = e.time;
-                                deathPos.slot = slot;
-                                deathPos.type = "deaths_pos";
-                                deathPos.key = "[" + Math.round(intervalEntry.x) + "," + Math.round(intervalEntry.y)
-                                        + "]";
-                                deathPos.posData = true;
-                                populateTeamfight(deathPos, tf, meta);
+                                Entry intervalEntry = intervalState.get(ev.time()).get(slot);
+                                if (intervalEntry.x != null && intervalEntry.y != null) {
+                                    Entry deathPos = new Entry();
+                                    deathPos.time = ev.time();
+                                    deathPos.slot = slot;
+                                    deathPos.type = "deaths_pos";
+                                    deathPos.key = "[" + Math.round(intervalEntry.x) + ","
+                                            + Math.round(intervalEntry.y) + "]";
+                                    deathPos.posData = true;
+                                    populateTeamfight(deathPos, tf, meta);
 
-                                tf.players.get(slot).deaths += 1;
+                                    tf.players.get(slot).deaths += 1;
+                                }
                             }
-                        }
 
-                    } else if ("buyback_log".equals(e.type)) {
-                        if (e.slot != null && e.slot < tf.players.size()) {
-                            tf.players.get(e.slot).buybacks += 1;
-                        }
-
-                    } else if ("damage".equals(e.type)) {
-                        if (e.targethero != null && e.targethero &&
-                                (e.targetillusion == null || !e.targetillusion)) {
-                            if (e.slot != null && e.slot < tf.players.size()) {
-                                tf.players.get(e.slot).damage += e.value;
+                        } else if ("buyback_log".equals(ev.type())) {
+                            if (ev.slot() != null && ev.slot() < tf.players.size()) {
+                                tf.players.get(ev.slot()).buybacks += 1;
                             }
-                        }
 
-                    } else if ("healing".equals(e.type)) {
-                        if (e.targethero != null && e.targethero &&
-                                (e.targetillusion == null || !e.targetillusion)) {
-                            if (e.slot != null && e.slot < tf.players.size()) {
-                                tf.players.get(e.slot).healing += e.value;
+                        } else if ("damage".equals(ev.type())) {
+                            if (ev.targethero() != null && ev.targethero() &&
+                                    (ev.targetillusion() == null || !ev.targetillusion())) {
+                                if (ev.slot() != null && ev.slot() < tf.players.size()) {
+                                    tf.players.get(ev.slot()).damage += ev.value();
+                                }
                             }
-                        }
 
-                    } else if ("gold_reasons".equals(e.type) || "xp_reasons".equals(e.type)) {
-                        if (e.slot != null && e.slot < tf.players.size()) {
-                            if ("gold_reasons".equals(e.type)) {
-                                tf.players.get(e.slot).gold_delta += e.value;
-                            } else {
-                                tf.players.get(e.slot).xp_delta += e.value;
+                        } else if ("healing".equals(ev.type())) {
+                            if (ev.targethero() != null && ev.targethero() &&
+                                    (ev.targetillusion() == null || !ev.targetillusion())) {
+                                if (ev.slot() != null && ev.slot() < tf.players.size()) {
+                                    tf.players.get(ev.slot()).healing += ev.value();
+                                }
                             }
-                        }
 
-                    } else if ("ability_uses".equals(e.type) || "item_uses".equals(e.type)) {
-                        if (e.player_slot != null) {
-                            int computedSlot = e.player_slot % (128 - 5);
-                            if (computedSlot < tf.players.size()) {
-                                TeamfightPlayer tfPlayer = tf.players.get(computedSlot);
-                                if ("ability_uses".equals(e.type)) {
-                                    tfPlayer.ability_uses.put(e.key,
-                                            tfPlayer.ability_uses.getOrDefault(e.key, 0) + 1);
+                        } else if ("gold_reasons".equals(ev.type()) || "xp_reasons".equals(ev.type())) {
+                            if (ev.slot() != null && ev.slot() < tf.players.size()) {
+                                if ("gold_reasons".equals(ev.type())) {
+                                    tf.players.get(ev.slot()).gold_delta += ev.value();
                                 } else {
-                                    tfPlayer.item_uses.put(e.key,
-                                            tfPlayer.item_uses.getOrDefault(e.key, 0) + 1);
+                                    tf.players.get(ev.slot()).xp_delta += ev.value();
+                                }
+                            }
+
+                        } else if ("ability_uses".equals(ev.type()) || "item_uses".equals(ev.type())) {
+                            if (ev.playerSlot() != null) {
+                                int computedSlot = ev.playerSlot() % (128 - 5);
+                                if (computedSlot < tf.players.size()) {
+                                    TeamfightPlayer tfPlayer = tf.players.get(computedSlot);
+                                    if ("ability_uses".equals(ev.type())) {
+                                        tfPlayer.ability_uses.put(ev.key(),
+                                                tfPlayer.ability_uses.getOrDefault(ev.key(), 0) + 1);
+                                    } else {
+                                        tfPlayer.item_uses.put(ev.key(),
+                                                tfPlayer.item_uses.getOrDefault(ev.key(), 0) + 1);
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
 
-        return teamfights;
+            return result;
+        }
     }
 
     private void populateTeamfight(Entry e, Teamfight container, Metadata meta) {
