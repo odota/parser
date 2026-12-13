@@ -66,7 +66,7 @@ public class Main {
     // than by the HTTP dispatch pool so that /stats and /healthz, which take
     // no permit, always get a thread immediately instead of queueing behind
     // saturated parse threads.
-    static final int MAX_THREADS = Runtime.getRuntime().availableProcessors() * 4;
+    static final int MAX_THREADS = Runtime.getRuntime().availableProcessors() * 3;
     static final Semaphore PARSE_PERMITS = new Semaphore(MAX_THREADS, true);
     // Requests are admitted with tryAcquire() and fail fast with 503 when no
     // permit is available, rather than queueing unboundedly for one: queued
