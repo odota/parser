@@ -95,8 +95,19 @@
                 <artifactId>maven-compiler-plugin</artifactId>
                 <version>3.14.1</version>
                 <configuration>
-                    <source>21</source>
-                    <target>21</target>
+                    <source>25</source>
+                    <target>25</target>
+                    <!-- JDK 25 no longer runs annotation processors found only on the
+                         classpath; Clarity's processors (RELEASE_21) must be on the
+                         processor path explicitly or *_Event classes and
+                         META-INF/clarity/providers.txt are not generated. -->
+                    <annotationProcessorPaths>
+                        <path>
+                            <groupId>com.skadistats</groupId>
+                            <artifactId>clarity</artifactId>
+                            <version>5.0.2</version>
+                        </path>
+                    </annotationProcessorPaths>
                 </configuration>
             </plugin>
         </plugins>
