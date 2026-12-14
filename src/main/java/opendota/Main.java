@@ -38,10 +38,14 @@ import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import com.google.gson.JsonNull;
@@ -87,6 +91,16 @@ public class Main {
         .connectTimeout(CONNECT_TIMEOUT)
         .followRedirects(HttpClient.Redirect.NORMAL)
         .build();
+    // Fires at the download deadline to close a stalled response body
+    // stream, unblocking the reader thread parked in read() (closing an
+    // InputStream releases a thread blocked reading it, unlike cancelling
+    // the already-completed headers future). See downloadToChannel.
+    static final ScheduledExecutorService DOWNLOAD_WATCHDOG =
+        Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "download-deadline-watchdog");
+            thread.setDaemon(true);
+            return thread;
+        });
 
     // By default, /blob streams the downloaded replay to a temporary file
     // on disk and parses from it (see TempReplayFile). Set
@@ -676,8 +690,16 @@ public class Main {
         // Streams the download body into the temp file's channel. Headers
         // are bounded by the request timeout (REQUEST_TIMEOUT, set on the
         // request); the body copy is bounded by DOWNLOAD_TIMEOUT_SECONDS
-        // from the start of the exchange, checked on every chunk. Leaves
-        // the channel rewound to position 0, ready to parse.
+        // from the start of the exchange. The deadline is checked on every
+        // chunk, and a watchdog additionally closes the body stream at the
+        // deadline: a server that stalls mid-body leaves read() blocked
+        // waiting for a chunk that never arrives, so the per-chunk check
+        // alone would never fire and the parse permit held by this thread
+        // would leak indefinitely (observed wedging nodes at 0 parses/min
+        // with load 0.00). Closing the stream from another thread unblocks
+        // the parked read with an IOException, converted back to a
+        // TimeoutException here. Leaves the channel rewound to position 0,
+        // ready to parse.
         private static void downloadToChannel(HttpRequest request, FileChannel channel)
                 throws IOException, InterruptedException, TimeoutException {
             long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(DOWNLOAD_TIMEOUT_SECONDS);
@@ -688,11 +710,33 @@ public class Main {
                 Thread.currentThread().interrupt();
                 throw e;
             }
-            try (InputStream in = response.body()) {
+            InputStream in = response.body();
+            AtomicBoolean timedOut = new AtomicBoolean(false);
+            long remainingMillis = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+            ScheduledFuture<?> watchdog = DOWNLOAD_WATCHDOG.schedule(() -> {
+                timedOut.set(true);
+                try {
+                    in.close();
+                } catch (IOException ignored) {
+                }
+            }, Math.max(0, remainingMillis), TimeUnit.MILLISECONDS);
+            try (in) {
                 byte[] buffer = new byte[64 * 1024];
                 ByteBuffer chunk = ByteBuffer.wrap(buffer);
                 int n;
-                while ((n = in.read(buffer)) != -1) {
+                while (true) {
+                    try {
+                        n = in.read(buffer);
+                    } catch (IOException e) {
+                        if (timedOut.get()) {
+                            throw new TimeoutException(
+                                    "download exceeded " + DOWNLOAD_TIMEOUT_SECONDS + "s for " + request.uri());
+                        }
+                        throw e;
+                    }
+                    if (n == -1) {
+                        break;
+                    }
                     if (System.nanoTime() > deadlineNanos) {
                         throw new TimeoutException(
                                 "download exceeded " + DOWNLOAD_TIMEOUT_SECONDS + "s for " + request.uri());
@@ -703,6 +747,8 @@ public class Main {
                         channel.write(chunk);
                     }
                 }
+            } finally {
+                watchdog.cancel(false);
             }
             channel.position(0);
         }
