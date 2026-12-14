@@ -92,6 +92,11 @@ public class Main {
         .connectTimeout(CONNECT_TIMEOUT)
         .followRedirects(HttpClient.Redirect.NORMAL)
         .build();
+    // Port the HTTP server binds to and advertises to the service registry.
+    // PORT (or -Dopendota.port) overrides the default.
+    static final int DEFAULT_PARSER_PORT = 5600;
+    static final int PARSER_PORT = resolvePort();
+
     // By default, /blob streams the downloaded replay to a temporary file
     // on disk and parses from it (see TempReplayFile). Set
     // REPLAY_TEMP_FILE=false (or -Dopendota.replayTempFile=false) to hold
@@ -100,6 +105,27 @@ public class Main {
     // directory, which defaults to java.io.tmpdir.
     static final boolean REPLAY_TEMP_FILE = resolveReplayTempFile();
     static final Path REPLAY_TEMP_DIR = resolveReplayTempDir(REPLAY_TEMP_FILE);
+
+    private static int resolvePort() {
+        String value = System.getProperty("opendota.port");
+        if (value == null) {
+            value = System.getenv("PORT");
+        }
+        if (value == null || value.isBlank()) {
+            return DEFAULT_PARSER_PORT;
+        }
+        try {
+            int port = Integer.parseInt(value.trim());
+            if (port < 1 || port > 65535) {
+                System.err.println("PORT value '" + value + "' is out of range; using " + DEFAULT_PARSER_PORT);
+                return DEFAULT_PARSER_PORT;
+            }
+            return port;
+        } catch (NumberFormatException e) {
+            System.err.println("Invalid PORT value '" + value + "'; using " + DEFAULT_PARSER_PORT);
+            return DEFAULT_PARSER_PORT;
+        }
+    }
 
     // Temporary file storage by default: unset/blank means the default
     // (true), false/0/no/off selects in-memory storage, and anything
@@ -436,7 +462,7 @@ public class Main {
             System.setProperty("sun.net.httpserver.maxRspTime", "180000");
         }
 
-        HttpServer server = HttpServer.create(new InetSocketAddress(Integer.valueOf("5600")), 0);
+        HttpServer server = HttpServer.create(new InetSocketAddress(PARSER_PORT), 0);
         server.createContext("/", new MyHandler());
         server.createContext("/healthz", new HealthHandler());
         server.createContext("/blob", new BlobHandler());
@@ -989,9 +1015,6 @@ public class Main {
 }
 
 class RegisterTask extends TimerTask {
-    // Port the parser binds in Main.main; advertised to the registry.
-    private static final int PARSER_PORT = 5600;
-
     public void run() {
         if (System.getenv().containsKey("SERVICE_REGISTRY_HOST")) {
             try {
@@ -1039,19 +1062,19 @@ class RegisterTask extends TimerTask {
             return h;
         }
         if (h.startsWith("[")) {
-            // "[::1]" or "[::1]:5600"
-            return h.endsWith("]") ? h + ":" + PARSER_PORT : h;
+            // "[::1]" or "[::1]:<port>"
+            return h.endsWith("]") ? h + ":" + Main.PARSER_PORT : h;
         }
         long colons = h.chars().filter(c -> c == ':').count();
         if (colons == 0) {
-            return h + ":" + PARSER_PORT;
+            return h + ":" + Main.PARSER_PORT;
         }
         if (colons == 1) {
             // Already host:port (tolerate a trailing colon)
-            return h.endsWith(":") ? h + PARSER_PORT : h;
+            return h.endsWith(":") ? h + Main.PARSER_PORT : h;
         }
         // Bare IPv6 literal: bracket it so the port separator is unambiguous
-        return "[" + h + "]:" + PARSER_PORT;
+        return "[" + h + "]:" + Main.PARSER_PORT;
     }
 
     private static String httpGet(String url) throws IOException, InterruptedException {

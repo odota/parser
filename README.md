@@ -3,11 +3,18 @@ Replay parse server generating logs from replay files
 
 Quickstart
 ----
-* Run the Java project (it'll start a webserver on port 5600)
+* Run the Java project (it'll start a webserver on port 5600 by default; set `PORT` to override)
 * Or build manually with `mvn install`
 * Run manually with `java -jar target/stats-0.1.0.jar`
 * POST a .dem replay file to the server (example: scripts/test.sh)
 * The parser returns line-delimited JSON in the HTTP response
+
+Server port
+----
+The HTTP server listens on port 5600 by default. Set `PORT` to bind a
+different port (or `-Dopendota.port` to override `PORT`); the same port is
+used when advertising the parser to the service registry. Invalid or
+out-of-range values fall back to 5600 with a warning.
 
 Service registry configuration
 ----
