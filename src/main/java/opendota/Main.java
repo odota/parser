@@ -36,17 +36,18 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Timer;
 import java.util.TimerTask;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.Flow;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
 
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
@@ -91,17 +92,6 @@ public class Main {
         .connectTimeout(CONNECT_TIMEOUT)
         .followRedirects(HttpClient.Redirect.NORMAL)
         .build();
-    // Fires at the download deadline to close a stalled response body
-    // stream, unblocking the reader thread parked in read() (closing an
-    // InputStream releases a thread blocked reading it, unlike cancelling
-    // the already-completed headers future). See downloadToChannel.
-    static final ScheduledExecutorService DOWNLOAD_WATCHDOG =
-        Executors.newSingleThreadScheduledExecutor(runnable -> {
-            Thread thread = new Thread(runnable, "download-deadline-watchdog");
-            thread.setDaemon(true);
-            return thread;
-        });
-
     // By default, /blob streams the downloaded replay to a temporary file
     // on disk and parses from it (see TempReplayFile). Set
     // REPLAY_TEMP_FILE=false (or -Dopendota.replayTempFile=false) to hold
@@ -687,68 +677,173 @@ public class Main {
             }
         }
 
-        // Streams the download body into the temp file's channel. Headers
-        // are bounded by the request timeout (REQUEST_TIMEOUT, set on the
-        // request); the body copy is bounded by DOWNLOAD_TIMEOUT_SECONDS
-        // from the start of the exchange. The deadline is checked on every
-        // chunk, and a watchdog additionally closes the body stream at the
-        // deadline: a server that stalls mid-body leaves read() blocked
-        // waiting for a chunk that never arrives, so the per-chunk check
-        // alone would never fire and the parse permit held by this thread
-        // would leak indefinitely (observed wedging nodes at 0 parses/min
-        // with load 0.00). Closing the stream from another thread unblocks
-        // the parked read with an IOException, converted back to a
-        // TimeoutException here. Leaves the channel rewound to position 0,
-        // ready to parse.
+        // One delivered body chunk, or a terminal signal (error / EOF).
+        private record BodyChunk(List<ByteBuffer> buffers, Throwable error, boolean eof) {
+        }
+
+        // Bridges HttpClient's push-based BodySubscriber (invoked on
+        // HttpClient's own delivery threads) to this handler thread via a
+        // bounded queue. Demand is capped at the queue capacity and topped
+        // up one-for-one as the reader consumes, so at most QUEUE_CAPACITY
+        // chunks are ever in flight and onNext never has to block. The
+        // reader polls with the remaining download deadline instead of
+        // parking in InputStream.read(): a server that stalls mid-body
+        // (headers received, then silence) therefore cannot wedge the
+        // thread -- and the parse permit it holds -- forever, which a
+        // per-chunk deadline check alone could never fire for (observed
+        // nodes wedged at 0 parses/min with load 0.00). No watchdog thread
+        // is needed; HttpRequest.timeout() only bounds the headers phase.
+        private static final class QueuedBodySubscriber
+                implements HttpResponse.BodySubscriber<Void> {
+            private static final int QUEUE_CAPACITY = 64;
+            private static final CompletionStage<Void> DONE =
+                    CompletableFuture.completedFuture(null);
+
+            final BlockingQueue<BodyChunk> queue = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
+            private volatile Flow.Subscription subscription;
+            private volatile boolean cancelled;
+
+            // Completed immediately, like the JDK's own stream subscriber:
+            // the consumer reads from `queue`, not from a returned body
+            // object, and sendAsync(...).get() should return as soon as
+            // the headers arrive.
+            @Override
+            public CompletionStage<Void> getBody() {
+                return DONE;
+            }
+
+            @Override
+            public void onSubscribe(Flow.Subscription s) {
+                subscription = s;
+                s.request(QUEUE_CAPACITY);
+            }
+
+            @Override
+            public void onNext(List<ByteBuffer> items) {
+                if (cancelled || queue.offer(new BodyChunk(items, null, false))) {
+                    return;
+                }
+                // Demand never exceeds the queue capacity, so the queue
+                // cannot fill while the reader keeps up; treat a full
+                // queue as a broken publisher and fail the download.
+                cancelSubscription();
+                offerTerminal(new BodyChunk(null,
+                        new IOException("download chunk queue overflow"), false));
+            }
+
+            @Override
+            public void onError(Throwable t) {
+                offerTerminal(new BodyChunk(null, t, false));
+            }
+
+            @Override
+            public void onComplete() {
+                offerTerminal(new BodyChunk(null, null, true));
+            }
+
+            // Terminal signals are not demand-bound and may arrive while
+            // the queue is momentarily full; retry until the reader drains
+            // a slot (it is actively consuming whenever the queue is
+            // non-empty) or abandons the download (cancel()).
+            private void offerTerminal(BodyChunk terminal) {
+                while (!cancelled && !queue.offer(terminal)) {
+                    LockSupport.parkNanos(1_000_000);
+                }
+            }
+
+            void consumed() {
+                Flow.Subscription s = subscription;
+                if (!cancelled && s != null) {
+                    s.request(1);
+                }
+            }
+
+            void cancel() {
+                cancelled = true;
+                cancelSubscription();
+            }
+
+            private void cancelSubscription() {
+                Flow.Subscription s = subscription;
+                if (s != null) {
+                    s.cancel();
+                }
+            }
+        }
+
+        // Streams the download body into the temp file's channel. The whole
+        // exchange (headers plus body) is bounded by
+        // DOWNLOAD_TIMEOUT_SECONDS from the start; headers are additionally
+        // bounded by the request timeout (REQUEST_TIMEOUT, set on the
+        // request). Leaves the channel rewound to position 0, ready to
+        // parse.
         private static void downloadToChannel(HttpRequest request, FileChannel channel)
                 throws IOException, InterruptedException, TimeoutException {
             long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(DOWNLOAD_TIMEOUT_SECONDS);
-            HttpResponse<InputStream> response;
+            QueuedBodySubscriber subscriber = new QueuedBodySubscriber();
             try {
-                response = HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.ofInputStream());
+                HttpResponse.BodyHandler<Void> handler = info -> subscriber;
+                long remainingNanos = deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0) {
+                    throw new TimeoutException(
+                            "download exceeded " + DOWNLOAD_TIMEOUT_SECONDS + "s for " + request.uri());
+                }
+                HTTP_CLIENT.sendAsync(request, handler).get(remainingNanos, TimeUnit.NANOSECONDS);
+            } catch (TimeoutException e) {
+                subscriber.cancel();
+                throw e;
             } catch (InterruptedException e) {
+                subscriber.cancel();
                 Thread.currentThread().interrupt();
                 throw e;
-            }
-            InputStream in = response.body();
-            AtomicBoolean timedOut = new AtomicBoolean(false);
-            long remainingMillis = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
-            ScheduledFuture<?> watchdog = DOWNLOAD_WATCHDOG.schedule(() -> {
-                timedOut.set(true);
-                try {
-                    in.close();
-                } catch (IOException ignored) {
+            } catch (ExecutionException e) {
+                subscriber.cancel();
+                Throwable cause = e.getCause();
+                if (cause instanceof IOException io) {
+                    throw io;
                 }
-            }, Math.max(0, remainingMillis), TimeUnit.MILLISECONDS);
-            try (in) {
-                byte[] buffer = new byte[64 * 1024];
-                ByteBuffer chunk = ByteBuffer.wrap(buffer);
-                int n;
+                throw new IOException(cause);
+            }
+            try {
                 while (true) {
-                    try {
-                        n = in.read(buffer);
-                    } catch (IOException e) {
-                        if (timedOut.get()) {
-                            throw new TimeoutException(
-                                    "download exceeded " + DOWNLOAD_TIMEOUT_SECONDS + "s for " + request.uri());
-                        }
-                        throw e;
-                    }
-                    if (n == -1) {
-                        break;
-                    }
-                    if (System.nanoTime() > deadlineNanos) {
+                    long remainingNanos = deadlineNanos - System.nanoTime();
+                    if (remainingNanos <= 0) {
                         throw new TimeoutException(
                                 "download exceeded " + DOWNLOAD_TIMEOUT_SECONDS + "s for " + request.uri());
                     }
-                    chunk.clear();
-                    chunk.limit(n);
-                    while (chunk.hasRemaining()) {
-                        channel.write(chunk);
+                    BodyChunk chunk;
+                    try {
+                        chunk = subscriber.queue.poll(remainingNanos, TimeUnit.NANOSECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw e;
                     }
+                    if (chunk == null) {
+                        // Nothing arrived within the remaining deadline: the
+                        // server stalled mid-body. The subscription is
+                        // cancelled in the finally below.
+                        throw new TimeoutException(
+                                "download exceeded " + DOWNLOAD_TIMEOUT_SECONDS + "s for " + request.uri());
+                    }
+                    if (chunk.eof()) {
+                        break;
+                    }
+                    if (chunk.error() != null) {
+                        Throwable error = chunk.error();
+                        if (error instanceof IOException io) {
+                            throw io;
+                        }
+                        throw new IOException(error);
+                    }
+                    for (ByteBuffer buffer : chunk.buffers()) {
+                        while (buffer.hasRemaining()) {
+                            channel.write(buffer);
+                        }
+                    }
+                    subscriber.consumed();
                 }
             } finally {
-                watchdog.cancel(false);
+                subscriber.cancel();
             }
             channel.position(0);
         }
