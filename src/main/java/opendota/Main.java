@@ -27,7 +27,6 @@ import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.LinkedHashMap;
@@ -36,18 +35,16 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Timer;
 import java.util.TimerTask;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Flow;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.locks.LockSupport;
 
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
@@ -71,20 +68,43 @@ public class Main {
         }
     }
 
-    // Caps concurrent parses (direct POSTs and /blob downloads+parses) since
-    // each one holds in-memory copies of the replay (the raw replay is
-    // streamed to a temp file by default; see below) and the parsed output
-    // at once; more concurrent parses than this
-    // could exhaust available memory under load. Enforced by PARSE_PERMITS
-    // rather than by the HTTP dispatch pool so that /stats and /healthz, which
-    // take no permit, always get a thread immediately instead of queueing
-    // behind saturated parse threads.
-    static final int MAX_THREADS = Runtime.getRuntime().availableProcessors() * 5;
-    static final Semaphore PARSE_PERMITS = new Semaphore(MAX_THREADS, true);
-    // Requests are admitted with tryAcquire() and fail fast with 503 when no
-    // permit is available, rather than queueing unboundedly for one: queued
-    // requests whose clients have already timed out otherwise pile up as
-    // parked threads holding half-closed sockets.
+    // Concurrency is controlled in two stages so I/O-bound /blob downloads
+    // can overlap without oversubscribing CPU/heap during Clarity parsing:
+    //  - INFLIGHT_PERMITS (MAX_THREADS, default cores * 5) caps total admitted
+    //    requests and fails fast with 503 when saturated. Also advertised to
+    //    the service registry (?size=).
+    //  - PARSE_PERMITS (MAX_PARSES, default cores) caps concurrent CPU/memory-
+    //    intensive parses; admitted requests wait in FIFO order (bounded by
+    //    INFLIGHT_PERMITS) while downloaded replays rest cheaply on disk.
+    // /stats and /healthz take no permit so they remain responsive under load.
+    static final int DEFAULT_MAX_THREADS = Runtime.getRuntime().availableProcessors() * 5;
+    static final int MAX_THREADS = resolvePositiveInt("opendota.maxThreads", "MAX_THREADS", DEFAULT_MAX_THREADS);
+    static final int DEFAULT_MAX_PARSES = Math.min(MAX_THREADS, Runtime.getRuntime().availableProcessors());
+    static final int MAX_PARSES = resolvePositiveInt("opendota.maxParses", "MAX_PARSES", DEFAULT_MAX_PARSES);
+    static final Semaphore INFLIGHT_PERMITS = new Semaphore(MAX_THREADS);
+    static final Semaphore PARSE_PERMITS = new Semaphore(MAX_PARSES, true);
+    static final AtomicLong rejectedRequests = new AtomicLong();
+
+    @FunctionalInterface
+    interface Permit extends AutoCloseable {
+        @Override
+        void close();
+    }
+
+    private static Permit tryAcquireInflightPermit(HttpExchange t) throws IOException {
+        if (!INFLIGHT_PERMITS.tryAcquire()) {
+            rejectedRequests.incrementAndGet();
+            System.err.println("No inflight permit available; rejecting request with 503");
+            t.sendResponseHeaders(503, -1);
+            return null;
+        }
+        return INFLIGHT_PERMITS::release;
+    }
+
+    private static Permit acquireParsePermit() throws InterruptedException {
+        PARSE_PERMITS.acquire();
+        return PARSE_PERMITS::release;
+    }
     static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(15);
     static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
     static final long DOWNLOAD_TIMEOUT_SECONDS = 180;
@@ -105,6 +125,27 @@ public class Main {
     // directory, which defaults to java.io.tmpdir.
     static final boolean REPLAY_TEMP_FILE = resolveReplayTempFile();
     static final Path REPLAY_TEMP_DIR = resolveReplayTempDir(REPLAY_TEMP_FILE);
+
+    private static int resolvePositiveInt(String sysProp, String envVar, int defaultValue) {
+        String value = System.getProperty(sysProp);
+        if (value == null) {
+            value = System.getenv(envVar);
+        }
+        if (value == null || value.isBlank()) {
+            return defaultValue;
+        }
+        try {
+            int parsed = Integer.parseInt(value.trim());
+            if (parsed < 1) {
+                System.err.println(envVar + " value '" + value + "' must be >= 1; using " + defaultValue);
+                return defaultValue;
+            }
+            return parsed;
+        } catch (NumberFormatException e) {
+            System.err.println("Invalid " + envVar + " value '" + value + "'; using " + defaultValue);
+            return defaultValue;
+        }
+    }
 
     private static int resolvePort() {
         String value = System.getProperty("opendota.port");
@@ -224,6 +265,42 @@ public class Main {
                 channel.close(); // deletes the file (DELETE_ON_CLOSE)
             } catch (IOException e) {
                 System.err.println("Failed to close temp replay file: " + e);
+            }
+        }
+    }
+
+    /**
+     * Unified handle for a downloaded replay stored either in memory or in a
+     * DELETE_ON_CLOSE temporary file.
+     */
+    sealed interface ReplayData extends AutoCloseable {
+        /** Opens a mark/reset-capable stream over the raw downloaded bytes. */
+        InputStream openStream() throws IOException;
+
+        @Override
+        void close();
+
+        record InMemory(byte[] bytes) implements ReplayData {
+            @Override
+            public InputStream openStream() {
+                return new ByteArrayInputStream(bytes);
+            }
+
+            @Override
+            public void close() {
+            }
+        }
+
+        record TempFile(TempReplayFile file) implements ReplayData {
+            @Override
+            public InputStream openStream() throws IOException {
+                file.channel().position(0);
+                return new BufferedInputStream(Channels.newInputStream(file.channel()));
+            }
+
+            @Override
+            public void close() {
+                file.close();
             }
         }
     }
@@ -443,6 +520,7 @@ public class Main {
     }
 
     public static void main(String[] args) throws Exception {
+        System.err.println("Concurrency limits: MAX_THREADS=" + MAX_THREADS + ", MAX_PARSES=" + MAX_PARSES);
         if (REPLAY_TEMP_FILE) {
             System.err.println("REPLAY_TEMP_FILE=true; storing downloaded replays in temporary files under "
                     + (REPLAY_TEMP_DIR != null ? REPLAY_TEMP_DIR : System.getProperty("java.io.tmpdir")));
@@ -467,17 +545,11 @@ public class Main {
         server.createContext("/healthz", new HealthHandler());
         server.createContext("/blob", new BlobHandler());
         server.createContext("/stats", new StatsHandler());
-        // Dispatch every exchange on a cached pool (a thread is created on
-        // demand and reused for 60s) instead of a fixed pool capped at parse
-        // concurrency. Parse execution itself is gated by PARSE_PERMITS in
-        // MyHandler/BlobHandler, acquired before any replay bytes are read
-        // or downloaded, so excess parse exchanges wait holding no replay
-        // data. /stats and /healthz take no permit, reserving dispatch
-        // capacity for them regardless of parse load. (HttpServer has a
-        // single global executor and the exchange's request/context is not
-        // yet available when it submits the exchange task, so there is no
-        // per-context executor to route /stats to a dedicated thread.)
-        server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
+        // Dispatch every exchange on a virtual thread so /stats, /healthz,
+        // fast-fail 503 rejections, and slow client response writes never
+        // spawn unbounded OS threads or queue behind saturated parses.
+        // Concurrency is gated by INFLIGHT_PERMITS and PARSE_PERMITS.
+        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
         server.start();
 
         // Re-register ourselves
@@ -489,13 +561,11 @@ public class Main {
     static class MyHandler implements HttpHandler {
         @Override
         public void handle(HttpExchange t) throws IOException {
-            try (t) {
-                if (!PARSE_PERMITS.tryAcquire()) {
-                    System.err.println("No parse permit available; rejecting request with 503");
-                    t.sendResponseHeaders(503, -1);
+            try (t; Permit inflight = tryAcquireInflightPermit(t)) {
+                if (inflight == null) {
                     return;
                 }
-                try {
+                try (Permit parsePermit = acquireParsePermit()) {
                     t.getResponseHeaders().set("X-Instance-Type", instanceType);
                     t.sendResponseHeaders(200, 0);
                     InputStream is = t.getRequestBody();
@@ -511,8 +581,9 @@ public class Main {
                     } catch (Exception e) {
                         e.printStackTrace();
                     }
-                } finally {
-                    PARSE_PERMITS.release();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    t.sendResponseHeaders(503, -1);
                 }
             }
         }
@@ -566,6 +637,11 @@ public class Main {
                     stats.addProperty("p50_download_time_ms", p50DownloadTimeMs);
                 }
                 stats.addProperty("download_timeouts", downloadTimeouts.get());
+                stats.addProperty("active_inflight", MAX_THREADS - INFLIGHT_PERMITS.availablePermits());
+                stats.addProperty("max_inflight", MAX_THREADS);
+                stats.addProperty("active_parses", MAX_PARSES - PARSE_PERMITS.availablePermits());
+                stats.addProperty("max_parses", MAX_PARSES);
+                stats.addProperty("rejected_requests", rejectedRequests.get());
                 stats.addProperty("replay_temp_file", REPLAY_TEMP_FILE);
                 if (REPLAY_TEMP_FILE) {
                     stats.addProperty("replay_temp_dir", REPLAY_TEMP_DIR != null
@@ -585,21 +661,17 @@ public class Main {
         @Override
         public void handle(HttpExchange t) throws IOException {
             try (t) {
-                if (!PARSE_PERMITS.tryAcquire()) {
-                    System.err.println("No parse permit available; rejecting request with 503");
-                    t.sendResponseHeaders(503, -1);
-                    return;
-                }
                 byte[] parseOut;
-                try {
+                try (Permit inflight = tryAcquireInflightPermit(t)) {
+                    if (inflight == null) {
+                        return;
+                    }
                     parseOut = handleBlob(t);
-                } finally {
-                    PARSE_PERMITS.release();
                 }
-                // Write the response after releasing the permit: a client that
-                // stops reading can block this write for a long time, and
-                // holding a permit across it stalls every queued parse behind
-                // it (observed wedging a node with all permits stuck in write).
+                // Write the response after releasing the inflight permit: a client
+                // that stops reading can block this write for a long time, and
+                // holding a permit across it stalls every queued parse behind it
+                // (observed wedging a node with all permits stuck in write).
                 if (parseOut != null) {
                     t.getResponseHeaders().set("X-Instance-Type", instanceType);
                     t.sendResponseHeaders(200, parseOut.length);
@@ -609,7 +681,7 @@ public class Main {
         }
 
         // Downloads and parses the replay, returning the parsed blob for the
-        // caller to write (after it releases the parse permit), or null if an
+        // caller to write (after it releases the inflight permit), or null if an
         // error response has already been sent. The caller owns the exchange.
         private byte[] handleBlob(HttpExchange t) throws IOException {
             URI replayUrl;
@@ -623,51 +695,30 @@ public class Main {
                 t.sendResponseHeaders(500, -1);
                 return null;
             }
-            // Stage 1: download the full replay, into memory or (when
-            // REPLAY_TEMP_FILE is enabled) streamed to a DELETE_ON_CLOSE
-            // temp file on disk (see TempReplayFile). The finally below
-            // closes that file -- deleting it -- on every exit path:
-            // success, download failure/timeout, and decompression/parse
-            // failure.
-            TempReplayFile tempReplayFile = null;
-            try {
-                long tStart = System.currentTimeMillis();
-                System.err.println("Download started for replay_url: " + replayUrl);
-                byte[] compressIn = null;
-                try {
-                    HttpRequest request = HttpRequest.newBuilder()
-                            .uri(replayUrl)
-                            .timeout(REQUEST_TIMEOUT)
-                            .build();
-                    if (REPLAY_TEMP_FILE) {
-                        tempReplayFile = TempReplayFile.create();
-                        downloadToChannel(request, tempReplayFile.channel());
-                    } else {
-                        compressIn = sendWithDownloadTimeout(request, HttpResponse.BodyHandlers.ofByteArray());
-                    }
-                } catch (Exception e) {
-                    if (isDownloadTimeout(e)) {
-                        downloadTimeouts.incrementAndGet();
-                    }
-                    e.printStackTrace();
-                    System.err.println("Download failed for replay_url: " + replayUrl);
-                    // Network/connection failure while downloading, may be worth retrying
-                    t.sendResponseHeaders(500, -1);
-                    return null;
-                }
+
+            // Stage 1: download the full replay into a ReplayData handle (temp
+            // file on disk by default, or in-memory when REPLAY_TEMP_FILE=false).
+            // Try-with-resources closes and deletes any temp file on every exit path.
+            long tStart = System.currentTimeMillis();
+            System.err.println("Download started for replay_url: " + replayUrl);
+            try (ReplayData replay = downloadReplay(replayUrl)) {
                 long tDownloaded = System.currentTimeMillis();
                 System.err.format("download: %dms (%s)\n", tDownloaded - tStart, replayUrl);
                 recordDownload(tDownloaded - tStart);
 
-                // Stage 2: decompress (on the fly) and parse. The parse
-                // stream is closed (try-with-resources) before the finally
-                // above closes the temp file.
+                // Stage 2: acquire a CPU/memory parse permit, then decompress on
+                // the fly and parse. Holding PARSE_PERMITS only here lets downloads
+                // overlap without oversubscribing CPU/heap.
                 byte[] parseOut;
-                try (InputStream pi = tempReplayFile != null
-                        ? openParseInput(tempReplayFile) : openParseInput(compressIn)) {
+                try (Permit parsePermit = acquireParsePermit();
+                        InputStream pi = openParseInput(replay)) {
                     ByteArrayOutputStream parseOutStream = new ByteArrayOutputStream();
                     new Parse(pi, parseOutStream, true);
                     parseOut = parseOutStream.toByteArray();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    t.sendResponseHeaders(503, -1);
+                    return null;
                 } catch (DecompressionException e) {
                     e.printStackTrace();
                     System.err.println("Decompression failed for replay_url: " + replayUrl);
@@ -696,205 +747,125 @@ public class Main {
                 recordParse(tParsed - tDownloaded);
 
                 return parseOut;
-            } finally {
-                if (tempReplayFile != null) {
-                    tempReplayFile.close();
+            } catch (Exception e) {
+                if (isDownloadTimeout(e)) {
+                    downloadTimeouts.incrementAndGet();
                 }
+                e.printStackTrace();
+                System.err.println("Download failed for replay_url: " + replayUrl);
+                // Network/connection or HTTP error while downloading, may be worth retrying
+                t.sendResponseHeaders(500, -1);
+                return null;
             }
         }
 
-        // One delivered body chunk, or a terminal signal (error / EOF).
-        private record BodyChunk(List<ByteBuffer> buffers, Throwable error, boolean eof) {
-        }
-
-        // Bridges HttpClient's push-based BodySubscriber (invoked on
-        // HttpClient's own delivery threads) to this handler thread via a
-        // bounded queue. Demand is capped at the queue capacity and topped
-        // up one-for-one as the reader consumes, so at most QUEUE_CAPACITY
-        // chunks are ever in flight and onNext never has to block. The
-        // reader polls with the remaining download deadline instead of
-        // parking in InputStream.read(): a server that stalls mid-body
-        // (headers received, then silence) therefore cannot wedge the
-        // thread -- and the parse permit it holds -- forever, which a
-        // per-chunk deadline check alone could never fire for (observed
-        // nodes wedged at 0 parses/min with load 0.00). No watchdog thread
-        // is needed; HttpRequest.timeout() only bounds the headers phase.
-        private static final class QueuedBodySubscriber
+        // Streams response bytes directly into an already-open FileChannel
+        // (preserving DELETE_ON_CLOSE semantics) with 1-chunk backpressure.
+        // Because getBody() completes only on onComplete/onError, sendAsync().get(timeout)
+        // enforces the full headers+body deadline and cancels stalled transfers.
+        private static final class FileChannelBodySubscriber
                 implements HttpResponse.BodySubscriber<Void> {
-            private static final int QUEUE_CAPACITY = 64;
-            private static final CompletionStage<Void> DONE =
-                    CompletableFuture.completedFuture(null);
-
-            // One slot beyond the demand bound is reserved for the terminal
-            // chunk: demand never exceeds QUEUE_CAPACITY in-flight batches,
-            // so a terminal signal always finds a free slot. This matters
-            // because onComplete/onError can be delivered synchronously on
-            // the reader thread itself (inside consumed() -> request(1));
-            // retrying an offer into a full queue there deadlocks against
-            // the reader, the only thread that drains the queue (observed
-            // permits leaking permanently in offerTerminal).
-            final BlockingQueue<BodyChunk> queue = new ArrayBlockingQueue<>(QUEUE_CAPACITY + 1);
+            private final FileChannel channel;
+            private final CompletableFuture<Void> result = new CompletableFuture<>();
             private volatile Flow.Subscription subscription;
-            private volatile boolean cancelled;
 
-            // Completed immediately, like the JDK's own stream subscriber:
-            // the consumer reads from `queue`, not from a returned body
-            // object, and sendAsync(...).get() should return as soon as
-            // the headers arrive.
+            FileChannelBodySubscriber(FileChannel channel) {
+                this.channel = channel;
+            }
+
             @Override
             public CompletionStage<Void> getBody() {
-                return DONE;
+                return result;
             }
 
             @Override
             public void onSubscribe(Flow.Subscription s) {
-                subscription = s;
-                s.request(QUEUE_CAPACITY);
+                this.subscription = s;
+                s.request(1);
             }
 
             @Override
             public void onNext(List<ByteBuffer> items) {
-                if (cancelled || queue.offer(new BodyChunk(items, null, false))) {
-                    return;
+                try {
+                    for (ByteBuffer buf : items) {
+                        while (buf.hasRemaining()) {
+                            channel.write(buf);
+                        }
+                    }
+                    subscription.request(1);
+                } catch (IOException e) {
+                    subscription.cancel();
+                    result.completeExceptionally(e);
                 }
-                // Demand never exceeds the queue capacity, so the queue
-                // cannot fill while the reader keeps up; treat a full
-                // queue as a broken publisher and fail the download.
-                cancelSubscription();
-                offerTerminal(new BodyChunk(null,
-                        new IOException("download chunk queue overflow"), false));
             }
 
             @Override
-            public void onError(Throwable t) {
-                offerTerminal(new BodyChunk(null, t, false));
+            public void onError(Throwable throwable) {
+                result.completeExceptionally(throwable);
             }
 
             @Override
             public void onComplete() {
-                offerTerminal(new BodyChunk(null, null, true));
-            }
-
-            // Terminal signals are not demand-bound. The reserved slot
-            // above means this offer succeeds immediately whenever the
-            // publisher respects demand; the retry only guards against a
-            // broken publisher overfilling the queue, where the reader is
-            // in its poll loop and will drain a slot (or cancel()).
-            private void offerTerminal(BodyChunk terminal) {
-                while (!cancelled && !queue.offer(terminal)) {
-                    LockSupport.parkNanos(1_000_000);
-                }
-            }
-
-            void consumed() {
-                Flow.Subscription s = subscription;
-                if (!cancelled && s != null) {
-                    s.request(1);
-                }
-            }
-
-            void cancel() {
-                cancelled = true;
-                cancelSubscription();
-            }
-
-            private void cancelSubscription() {
-                Flow.Subscription s = subscription;
-                if (s != null) {
-                    s.cancel();
-                }
+                result.complete(null);
             }
         }
 
-        // Streams the download body into the temp file's channel. The whole
-        // exchange (headers plus body) is bounded by
-        // DOWNLOAD_TIMEOUT_SECONDS from the start; headers are additionally
-        // bounded by the request timeout (REQUEST_TIMEOUT, set on the
-        // request). Leaves the channel rewound to position 0, ready to
-        // parse.
-        private static void downloadToChannel(HttpRequest request, FileChannel channel)
-                throws IOException, InterruptedException, TimeoutException {
-            long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(DOWNLOAD_TIMEOUT_SECONDS);
-            QueuedBodySubscriber subscriber = new QueuedBodySubscriber();
-            try {
-                HttpResponse.BodyHandler<Void> handler = info -> subscriber;
-                long remainingNanos = deadlineNanos - System.nanoTime();
-                if (remainingNanos <= 0) {
-                    throw new TimeoutException(
-                            "download exceeded " + DOWNLOAD_TIMEOUT_SECONDS + "s for " + request.uri());
+        private static <T> HttpResponse.BodyHandler<T> okOnly(HttpResponse.BodyHandler<T> onOk) {
+            return info -> {
+                if (info.statusCode() / 100 != 2) {
+                    return HttpResponse.BodySubscribers.replacing(null);
                 }
-                HTTP_CLIENT.sendAsync(request, handler).get(remainingNanos, TimeUnit.NANOSECONDS);
-            } catch (TimeoutException e) {
-                subscriber.cancel();
-                throw e;
+                return onOk.apply(info);
+            };
+        }
+
+        private static ReplayData downloadReplay(URI replayUrl)
+                throws IOException, InterruptedException, TimeoutException {
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(replayUrl)
+                    .timeout(REQUEST_TIMEOUT)
+                    .build();
+            if (REPLAY_TEMP_FILE) {
+                TempReplayFile tempFile = TempReplayFile.create();
+                try {
+                    HttpResponse<Void> response = sendWithDownloadTimeout(
+                            request, okOnly(info -> new FileChannelBodySubscriber(tempFile.channel())));
+                    if (response.statusCode() / 100 != 2) {
+                        throw new IOException("Unexpected HTTP status " + response.statusCode() + " for " + replayUrl);
+                    }
+                    return new ReplayData.TempFile(tempFile);
+                } catch (Throwable t) {
+                    tempFile.close();
+                    throw t;
+                }
+            } else {
+                HttpResponse<byte[]> response = sendWithDownloadTimeout(
+                        request, okOnly(HttpResponse.BodyHandlers.ofByteArray()));
+                if (response.statusCode() / 100 != 2) {
+                    throw new IOException("Unexpected HTTP status " + response.statusCode() + " for " + replayUrl);
+                }
+                return new ReplayData.InMemory(response.body());
+            }
+        }
+
+        // Sends the request and waits for the full body, bounding the whole
+        // exchange (headers + body) by DOWNLOAD_TIMEOUT_SECONDS and cancelling
+        // a timed-out exchange. The request timeout alone only covers headers.
+        private static <T> HttpResponse<T> sendWithDownloadTimeout(
+                HttpRequest request, HttpResponse.BodyHandler<T> handler)
+                throws IOException, InterruptedException, TimeoutException {
+            CompletableFuture<HttpResponse<T>> future = HTTP_CLIENT.sendAsync(request, handler);
+            try {
+                return future.get(DOWNLOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
-                subscriber.cancel();
                 Thread.currentThread().interrupt();
                 throw e;
             } catch (ExecutionException e) {
-                subscriber.cancel();
                 Throwable cause = e.getCause();
                 if (cause instanceof IOException io) {
                     throw io;
                 }
                 throw new IOException(cause);
-            }
-            try {
-                while (true) {
-                    long remainingNanos = deadlineNanos - System.nanoTime();
-                    if (remainingNanos <= 0) {
-                        throw new TimeoutException(
-                                "download exceeded " + DOWNLOAD_TIMEOUT_SECONDS + "s for " + request.uri());
-                    }
-                    BodyChunk chunk;
-                    try {
-                        chunk = subscriber.queue.poll(remainingNanos, TimeUnit.NANOSECONDS);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw e;
-                    }
-                    if (chunk == null) {
-                        // Nothing arrived within the remaining deadline: the
-                        // server stalled mid-body. The subscription is
-                        // cancelled in the finally below.
-                        throw new TimeoutException(
-                                "download exceeded " + DOWNLOAD_TIMEOUT_SECONDS + "s for " + request.uri());
-                    }
-                    if (chunk.eof()) {
-                        break;
-                    }
-                    if (chunk.error() != null) {
-                        Throwable error = chunk.error();
-                        if (error instanceof IOException io) {
-                            throw io;
-                        }
-                        throw new IOException(error);
-                    }
-                    for (ByteBuffer buffer : chunk.buffers()) {
-                        while (buffer.hasRemaining()) {
-                            channel.write(buffer);
-                        }
-                    }
-                    subscriber.consumed();
-                }
-            } finally {
-                subscriber.cancel();
-            }
-            channel.position(0);
-        }
-
-        // Sends the request and waits for the full body to be held in
-        // memory, bounding the whole exchange by DOWNLOAD_TIMEOUT_SECONDS
-        // and cancelling a timed-out exchange. The request timeout alone
-        // only covers receiving headers.
-        private static <T> T sendWithDownloadTimeout(HttpRequest request, HttpResponse.BodyHandler<T> handler)
-                throws InterruptedException, ExecutionException, TimeoutException {
-            CompletableFuture<HttpResponse<T>> future = HTTP_CLIENT.sendAsync(request, handler);
-            try {
-                return future.get(DOWNLOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS).body();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw e;
             } finally {
                 if (!future.isDone()) {
                     future.cancel(true);
@@ -902,28 +873,17 @@ public class Main {
             }
         }
 
-        private static InputStream openParseInput(byte[] compressIn) throws DecompressionException {
-            // Determine compression type from the first few bytes
-            byte[] header = Arrays.copyOf(compressIn, Math.min(compressIn.length, 4));
-            return wrapParseInput(new ByteArrayInputStream(compressIn), header);
-        }
-
-        private static InputStream openParseInput(TempReplayFile replayFile) throws IOException {
-            FileChannel channel = replayFile.channel();
-            // Sniff the first bytes, then rewind so the decompressor sees
-            // the replay from the start.
-            ByteBuffer headerBuffer = ByteBuffer.allocate(4);
-            channel.position(0);
-            while (headerBuffer.hasRemaining() && channel.read(headerBuffer) != -1) {
-            }
-            channel.position(0);
-            byte[] header = Arrays.copyOf(headerBuffer.array(), headerBuffer.position());
-            InputStream raw = new BufferedInputStream(Channels.newInputStream(channel));
+        private static InputStream openParseInput(ReplayData replay) throws IOException {
+            InputStream raw = replay.openStream();
             try {
+                // Sniff the first 4 bytes, then rewind so the decompressor sees
+                // the replay from the start.
+                raw.mark(4);
+                byte[] header = raw.readNBytes(4);
+                raw.reset();
                 return wrapParseInput(raw, header);
             } catch (IOException e) {
-                // Don't leak the channel if a decompressor constructor
-                // rejects the data.
+                // Don't leak the stream if a decompressor constructor rejects the data.
                 try {
                     raw.close();
                 } catch (IOException closeError) {
