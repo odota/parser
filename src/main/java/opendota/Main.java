@@ -725,7 +725,15 @@ public class Main {
             private static final CompletionStage<Void> DONE =
                     CompletableFuture.completedFuture(null);
 
-            final BlockingQueue<BodyChunk> queue = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
+            // One slot beyond the demand bound is reserved for the terminal
+            // chunk: demand never exceeds QUEUE_CAPACITY in-flight batches,
+            // so a terminal signal always finds a free slot. This matters
+            // because onComplete/onError can be delivered synchronously on
+            // the reader thread itself (inside consumed() -> request(1));
+            // retrying an offer into a full queue there deadlocks against
+            // the reader, the only thread that drains the queue (observed
+            // permits leaking permanently in offerTerminal).
+            final BlockingQueue<BodyChunk> queue = new ArrayBlockingQueue<>(QUEUE_CAPACITY + 1);
             private volatile Flow.Subscription subscription;
             private volatile boolean cancelled;
 
@@ -767,10 +775,11 @@ public class Main {
                 offerTerminal(new BodyChunk(null, null, true));
             }
 
-            // Terminal signals are not demand-bound and may arrive while
-            // the queue is momentarily full; retry until the reader drains
-            // a slot (it is actively consuming whenever the queue is
-            // non-empty) or abandons the download (cancel()).
+            // Terminal signals are not demand-bound. The reserved slot
+            // above means this offer succeeds immediately whenever the
+            // publisher respects demand; the retry only guards against a
+            // broken publisher overfilling the queue, where the reader is
+            // in its poll loop and will drain a slot (or cancel()).
             private void offerTerminal(BodyChunk terminal) {
                 while (!cancelled && !queue.offer(terminal)) {
                     LockSupport.parkNanos(1_000_000);
