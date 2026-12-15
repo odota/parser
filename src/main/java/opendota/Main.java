@@ -70,14 +70,14 @@ public class Main {
 
     // Concurrency is controlled in two stages so I/O-bound /blob downloads
     // can overlap without oversubscribing CPU/heap during Clarity parsing:
-    //  - INFLIGHT_PERMITS (MAX_THREADS, default cores * 5) caps total admitted
+    //  - INFLIGHT_PERMITS (MAX_THREADS, default cores * 4) caps total admitted
     //    requests and fails fast with 503 when saturated. Also advertised to
     //    the service registry (?size=).
     //  - PARSE_PERMITS (MAX_PARSES, default cores) caps concurrent CPU/memory-
     //    intensive parses; admitted requests wait in FIFO order (bounded by
     //    INFLIGHT_PERMITS) while downloaded replays rest cheaply on disk.
     // /stats and /healthz take no permit so they remain responsive under load.
-    static final int DEFAULT_MAX_THREADS = Runtime.getRuntime().availableProcessors() * 5;
+    static final int DEFAULT_MAX_THREADS = Runtime.getRuntime().availableProcessors() * 4;
     static final int MAX_THREADS = resolvePositiveInt("opendota.maxThreads", "MAX_THREADS", DEFAULT_MAX_THREADS);
     static final int DEFAULT_MAX_PARSES = Math.min(MAX_THREADS, Runtime.getRuntime().availableProcessors());
     static final int MAX_PARSES = resolvePositiveInt("opendota.maxParses", "MAX_PARSES", DEFAULT_MAX_PARSES);
