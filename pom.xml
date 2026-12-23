@@ -36,7 +36,7 @@
         <dependency>
             <groupId>com.skadistats</groupId>
             <artifactId>clarity</artifactId>
-            <version>5.2.0</version>
+            <version>5.2.1</version>
         </dependency>
 
         <dependency>
@@ -105,7 +105,7 @@
                         <path>
                             <groupId>com.skadistats</groupId>
                             <artifactId>clarity</artifactId>
-                            <version>5.2.0</version>
+                            <version>5.2.1</version>
                         </path>
                     </annotationProcessorPaths>
                 </configuration>
