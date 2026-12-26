@@ -16,7 +16,6 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -28,23 +27,16 @@ import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Timer;
 import java.util.TimerTask;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Flow;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.LockSupport;
 
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
@@ -569,7 +561,8 @@ public class Main {
                     if ("given stream does not seem to contain a valid replay".equals(msg)
                             || "FAILED_TO_UNCOMPRESS(5)".equals(msg)
                             || "java.lang.reflect.InvocationTargetException".equals(msg)
-                            || (msg != null && msg.startsWith("invalid embedded packet size"))) {
+                            || (msg != null && (msg.startsWith("invalid embedded packet size")
+                                    || msg.startsWith("corrupted replay:")))) {
                         ex.printStackTrace();
                         System.err.println("Corrupted/truncated replay for replay_url: " + replayUrl);
                         // Corrupted/truncated replay, don't retry
@@ -605,118 +598,29 @@ public class Main {
             }
         }
 
-        // One delivered body chunk, or a terminal signal (error / EOF).
-        private record BodyChunk(List<ByteBuffer> buffers, Throwable error, boolean eof) {
-        }
-
-        // Bridges HttpClient's push-based BodySubscriber to a pull-based
-        // DownloadInputStream via a bounded queue so download, decompression,
-        // and parsing run pipelined with backpressure and a hard total deadline.
-        private static final class QueuedBodySubscriber
-                implements HttpResponse.BodySubscriber<DownloadInputStream> {
-            // Cap in-flight batches (~16KB each -> ~1MB buffered) so downloads
-            // can stay ahead of CPU-bound parsing without holding full replays
-            // in memory or on disk.
-            private static final int QUEUE_CAPACITY = 64;
-
-            // One slot beyond the demand bound is reserved for the terminal
-            // chunk (EOF or error) so onComplete/onError never blocks even if
-            // delivered synchronously on the reader thread inside request(1).
-            final BlockingQueue<BodyChunk> queue = new ArrayBlockingQueue<>(QUEUE_CAPACITY + 1);
-            private final DownloadInputStream stream;
-            private volatile Flow.Subscription subscription;
-            private volatile boolean cancelled;
+        // Wraps HttpClient's streaming InputStream (from BodyHandlers.ofInputStream)
+        // to enforce the overall download deadline and tag any mid-stream network
+        // failure/timeout as DownloadException so it is never mistaken for a
+        // decompression or Parse error.
+        private static final class DownloadInputStream extends FilterInputStream {
+            private final URI uri;
+            private final Thread deadlineThread;
+            private volatile boolean timedOut;
+            private volatile boolean closed;
+            private volatile Throwable downloadError;
             private volatile long completedNanos;
 
-            QueuedBodySubscriber(long deadlineNanos, URI uri) {
-                this.stream = new DownloadInputStream(this, deadlineNanos, uri);
-            }
-
-            @Override
-            public CompletionStage<DownloadInputStream> getBody() {
-                // Complete immediately so sendAsync returns as soon as 2xx
-                // response headers arrive and parsing can start streaming.
-                return CompletableFuture.completedFuture(stream);
-            }
-
-            @Override
-            public void onSubscribe(Flow.Subscription s) {
-                this.subscription = s;
-                if (cancelled) {
-                    s.cancel();
-                    return;
-                }
-                s.request(QUEUE_CAPACITY);
-            }
-
-            @Override
-            public void onNext(List<ByteBuffer> items) {
-                if (cancelled) {
-                    return;
-                }
-                if (!queue.offer(new BodyChunk(items, null, false))) {
-                    cancel();
-                    offerTerminal(new BodyChunk(null, new IOException("Download queue overflow"), false));
-                }
-            }
-
-            @Override
-            public void onError(Throwable throwable) {
-                offerTerminal(new BodyChunk(null, throwable, false));
-            }
-
-            @Override
-            public void onComplete() {
-                completedNanos = System.nanoTime();
-                offerTerminal(new BodyChunk(null, null, true));
-            }
-
-            private void offerTerminal(BodyChunk terminal) {
-                while (!cancelled && !queue.offer(terminal)) {
-                    LockSupport.parkNanos(1_000_000);
-                }
-            }
-
-            void consumed() {
-                Flow.Subscription s = this.subscription;
-                if (s != null && !cancelled) {
-                    s.request(1);
-                }
-            }
-
-            void cancel() {
-                cancelled = true;
-                Flow.Subscription s = this.subscription;
-                if (s != null) {
-                    s.cancel();
-                }
-                queue.clear();
-            }
-
-            long completedNanos() {
-                return completedNanos;
-            }
-        }
-
-        // Pulls downloaded chunks from QueuedBodySubscriber while enforcing the
-        // overall download deadline on every poll. Any network failure or
-        // timeout is recorded in downloadError and thrown as DownloadException
-        // so it can never be mistaken for a decompression or Parse failure.
-        private static final class DownloadInputStream extends InputStream {
-            private final QueuedBodySubscriber subscriber;
-            private final long deadlineNanos;
-            private final URI uri;
-            private final byte[] singleByte = new byte[1];
-            private List<ByteBuffer> currentBuffers;
-            private int currentBufferIdx;
-            private boolean eof;
-            private boolean closed;
-            private volatile Throwable downloadError;
-
-            DownloadInputStream(QueuedBodySubscriber subscriber, long deadlineNanos, URI uri) {
-                this.subscriber = subscriber;
-                this.deadlineNanos = deadlineNanos;
+            DownloadInputStream(InputStream in, long remainingNanos, URI uri) {
+                super(in);
                 this.uri = uri;
+                this.deadlineThread = Thread.ofVirtual().start(() -> {
+                    try {
+                        Thread.sleep(Duration.ofNanos(Math.max(1L, remainingNanos)));
+                        timedOut = true;
+                        in.close();
+                    } catch (InterruptedException | IOException ignored) {
+                    }
+                });
             }
 
             Throwable getDownloadError() {
@@ -724,98 +628,57 @@ public class Main {
             }
 
             long getCompletedNanos() {
-                return subscriber.completedNanos();
+                return completedNanos;
+            }
+
+            private DownloadException failDownload(IOException e) {
+                Throwable cause = timedOut
+                        ? new TimeoutException(
+                                "download exceeded " + DOWNLOAD_TIMEOUT_SECONDS + "s for " + uri)
+                        : e;
+                downloadError = cause;
+                return new DownloadException(cause);
             }
 
             @Override
             public int read() throws IOException {
-                int n = read(singleByte, 0, 1);
-                return n == -1 ? -1 : (singleByte[0] & 0xFF);
+                try {
+                    int b = in.read();
+                    if (b == -1 && completedNanos == 0) {
+                        completedNanos = System.nanoTime();
+                        deadlineThread.interrupt();
+                    }
+                    return b;
+                } catch (IOException e) {
+                    if (closed && !timedOut) {
+                        throw e;
+                    }
+                    throw failDownload(e);
+                }
             }
 
             @Override
             public int read(byte[] b, int off, int len) throws IOException {
-                Objects.checkFromIndexSize(off, len, b.length);
-                if (closed) {
-                    throw new IOException("Stream closed");
-                }
-                if (len == 0) {
-                    return 0;
-                }
-                while (true) {
-                    if (currentBuffers != null) {
-                        while (currentBufferIdx < currentBuffers.size()) {
-                            ByteBuffer buf = currentBuffers.get(currentBufferIdx);
-                            int rem = buf.remaining();
-                            if (rem > 0) {
-                                int toCopy = Math.min(rem, len);
-                                buf.get(b, off, toCopy);
-                                if (!buf.hasRemaining()) {
-                                    currentBufferIdx++;
-                                    if (currentBufferIdx >= currentBuffers.size()) {
-                                        currentBuffers = null;
-                                        currentBufferIdx = 0;
-                                        subscriber.consumed();
-                                    }
-                                }
-                                return toCopy;
-                            }
-                            currentBufferIdx++;
-                        }
-                        currentBuffers = null;
-                        currentBufferIdx = 0;
-                        subscriber.consumed();
+                try {
+                    int n = in.read(b, off, len);
+                    if (n == -1 && completedNanos == 0) {
+                        completedNanos = System.nanoTime();
+                        deadlineThread.interrupt();
                     }
-
-                    if (eof) {
-                        return -1;
+                    return n;
+                } catch (IOException e) {
+                    if (closed && !timedOut) {
+                        throw e;
                     }
-                    if (downloadError != null) {
-                        throw new DownloadException(downloadError);
-                    }
-
-                    long remainingNanos = deadlineNanos - System.nanoTime();
-                    if (remainingNanos <= 0) {
-                        TimeoutException te = new TimeoutException(
-                                "download exceeded " + DOWNLOAD_TIMEOUT_SECONDS + "s for " + uri);
-                        downloadError = te;
-                        subscriber.cancel();
-                        throw new DownloadException(te);
-                    }
-
-                    BodyChunk chunk;
-                    try {
-                        chunk = subscriber.queue.poll(remainingNanos, TimeUnit.NANOSECONDS);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        downloadError = e;
-                        subscriber.cancel();
-                        throw new DownloadException(e);
-                    }
-                    if (chunk == null) {
-                        TimeoutException te = new TimeoutException(
-                                "download exceeded " + DOWNLOAD_TIMEOUT_SECONDS + "s for " + uri);
-                        downloadError = te;
-                        subscriber.cancel();
-                        throw new DownloadException(te);
-                    }
-                    if (chunk.eof()) {
-                        eof = true;
-                        return -1;
-                    }
-                    if (chunk.error() != null) {
-                        downloadError = chunk.error();
-                        throw new DownloadException(chunk.error());
-                    }
-                    currentBuffers = chunk.buffers();
-                    currentBufferIdx = 0;
+                    throw failDownload(e);
                 }
             }
 
             @Override
-            public void close() {
+            public void close() throws IOException {
                 closed = true;
-                subscriber.cancel();
+                deadlineThread.interrupt();
+                super.close();
             }
         }
 
@@ -828,62 +691,58 @@ public class Main {
             return false;
         }
 
+        private static <T> HttpResponse.BodyHandler<T> okOnly(HttpResponse.BodyHandler<T> onOk) {
+            return info -> {
+                if (info.statusCode() / 100 != 2) {
+                    return HttpResponse.BodySubscribers.replacing(null);
+                }
+                return onOk.apply(info);
+            };
+        }
+
         // Sends the request and waits for response headers (bounded by
         // REQUEST_TIMEOUT on the request and the remaining download deadline).
-        // On 2xx, returns a streaming DownloadInputStream immediately so the
-        // caller can decompress and parse as body chunks arrive.
+        // On 2xx, returns a streaming DownloadInputStream backed by
+        // BodyHandlers.ofInputStream() so decompression and parsing pipeline
+        // directly with the download.
         private static DownloadInputStream openDownloadStream(URI replayUrl, long deadlineNanos)
                 throws IOException, InterruptedException, TimeoutException {
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(replayUrl)
                     .timeout(REQUEST_TIMEOUT)
                     .build();
-            AtomicReference<QueuedBodySubscriber> subscriberRef = new AtomicReference<>();
-            HttpResponse.BodyHandler<DownloadInputStream> handler = info -> {
-                if (info.statusCode() / 100 != 2) {
-                    return HttpResponse.BodySubscribers.replacing(null);
-                }
-                QueuedBodySubscriber sub = new QueuedBodySubscriber(deadlineNanos, replayUrl);
-                subscriberRef.set(sub);
-                return sub;
-            };
-            CompletableFuture<HttpResponse<DownloadInputStream>> future =
-                    HTTP_CLIENT.sendAsync(request, handler);
+            CompletableFuture<HttpResponse<InputStream>> future =
+                    HTTP_CLIENT.sendAsync(request, okOnly(HttpResponse.BodyHandlers.ofInputStream()));
             try {
                 long remainingNanos = deadlineNanos - System.nanoTime();
                 if (remainingNanos <= 0) {
                     throw new TimeoutException(
                             "download exceeded " + DOWNLOAD_TIMEOUT_SECONDS + "s for " + replayUrl);
                 }
-                HttpResponse<DownloadInputStream> response =
+                HttpResponse<InputStream> response =
                         future.get(remainingNanos, TimeUnit.NANOSECONDS);
                 if (response.statusCode() / 100 != 2) {
                     throw new IOException("Unexpected HTTP status " + response.statusCode() + " for " + replayUrl);
                 }
-                return response.body();
+                long bodyRemainingNanos = deadlineNanos - System.nanoTime();
+                if (bodyRemainingNanos <= 0) {
+                    try {
+                        response.body().close();
+                    } catch (IOException ignored) {
+                    }
+                    throw new TimeoutException(
+                            "download exceeded " + DOWNLOAD_TIMEOUT_SECONDS + "s for " + replayUrl);
+                }
+                return new DownloadInputStream(response.body(), bodyRemainingNanos, replayUrl);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                QueuedBodySubscriber sub = subscriberRef.get();
-                if (sub != null) {
-                    sub.cancel();
-                }
                 throw e;
             } catch (ExecutionException e) {
-                QueuedBodySubscriber sub = subscriberRef.get();
-                if (sub != null) {
-                    sub.cancel();
-                }
                 Throwable cause = e.getCause();
                 if (cause instanceof IOException io) {
                     throw io;
                 }
                 throw new IOException(cause);
-            } catch (Throwable t) {
-                QueuedBodySubscriber sub = subscriberRef.get();
-                if (sub != null) {
-                    sub.cancel();
-                }
-                throw t;
             } finally {
                 if (!future.isDone()) {
                     future.cancel(true);

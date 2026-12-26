@@ -550,10 +550,21 @@ public class Parse {
         serverTick = message.getTick();
     }
 
+    private static final int MAX_CONSECUTIVE_SYNTHETIC_TICKS = 100_000;
+    private int consecutiveSyntheticTicks = 0;
+
     @UsesStringTable("EntityNames")
     @UsesEntities
     @OnTickStart
     public void onTickStart(Context ctx, boolean synthetic) {
+        if (synthetic) {
+            if (++consecutiveSyntheticTicks > MAX_CONSECUTIVE_SYNTHETIC_TICKS) {
+                throw new IllegalStateException(
+                        "corrupted replay: bogus tick jump at tick " + ctx.getTick());
+            }
+        } else {
+            consecutiveSyntheticTicks = 0;
+        }
         /*
          * Iterator<Entity> cosmetics =
          * ctx.getProcessor(Entities.class).getAllByDtName("CDOTAWearableItem");
