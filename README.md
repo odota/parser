@@ -33,31 +33,13 @@ How the advertised host is chosen, in order of precedence:
 
 `RETRIEVER_SECRET` is sent as the registration key.
 
-Replay storage
+Concurrency & streaming
 ----
-By default, `/blob` streams the downloaded replay to a temporary file on
-disk and parses from that file. Set `REPLAY_TEMP_FILE=false` to hold the
-downloaded replay in memory instead.
-When enabled, the file is opened with NIO's
-`DELETE_ON_CLOSE`, so its bytes are held only through the open file handle
-(POSIX providers unlink it at open; Windows deletes it when the last
-handle closes). Nothing is left behind when the request finishes — on
-success and on every failure path (download timeout/failure,
-decompression and parse errors) — and the OS reclaims the space if the
-process dies, even under SIGKILL (e.g. the kernel OOM killer), where no
-cleanup code could run.
+A single concurrency limit (`MAX_THREADS`, or `-Dopendota.maxThreads`,
+default `availableProcessors() * 3`) controls both direct POST parses and
+`/blob` requests, and is advertised to the service registry (`?size=`).
+Requests beyond the limit fail fast with HTTP 503.
 
-* `REPLAY_TEMP_DIR` — directory for the temporary file (created if needed).
-  Defaults to `java.io.tmpdir`. Note that `/tmp` is a tmpfs (memory-backed)
-  on some systems; point this at real disk storage if reducing memory use
-  is the goal.
-* The system properties `-Dopendota.replayTempFile` and
-  `-Dopendota.replayTempDir` are equivalents and take precedence over the
-  env vars (so `-Dopendota.replayTempFile=false` selects the in-memory
-  mode). Unset, blank, or unrecognized `REPLAY_TEMP_FILE` values use the
-  default temporary-file storage.
-
-The mode in effect is reported by `/stats` as `replay_temp_file` (and
-`replay_temp_dir` when enabled). The parsed output returned by `/blob` is
-still held in memory either way; only the downloaded replay moves to disk
-(unless `REPLAY_TEMP_FILE=false` is set).
+`/blob` pipelines the replay download directly into decompression (zstd,
+bzip2, or raw `.dem`) and parsing over a bounded in-memory chunk queue,
+without buffering the full downloaded replay in memory or on disk.
